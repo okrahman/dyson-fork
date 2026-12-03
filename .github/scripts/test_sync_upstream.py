@@ -147,6 +147,36 @@ class ForkSync(unittest.TestCase):
         self.assertEqual(self.run_sync(), "included")
         self.assertIsNone(self.api.row)
 
+    def check_renamed_edits(self, fork_head):
+        gap = "gap\n" * 10
+        base = self.change(self.fork, {"lines": None, "z-fork": fork_head + gap + "fork tail\n"})
+        source = self.change(self.up, {"lines": None, "a-upstream": "upstream head\n" + gap + "base\n"})
+        self.assertEqual(self.run_sync(), "review")
+        default, tip = self.refs()
+        self.assertEqual(default, base)
+        self.assertEqual(cmd(self.fork, "show", tip + ":a-upstream"),
+                         ("upstream head\n" + gap + "fork tail\n").encode())
+        self.assertEqual(cmd(self.fork, "ls-tree", tip, "lines", "z-fork"), b"")
+        self.assertEqual(self.git.sha("show", "-s", "--format=%P", tip), f"{base} {source}")
+        self.assertEqual(self.api.row["body"].split("\n\n")[-1].splitlines(),
+                         ['    "a-upstream"', '    "lines"', '    "z-fork"'])
+
+    def test_divergent_renames_keep_disjoint_edits(self):
+        self.check_renamed_edits("base\n")
+
+    def test_divergent_renames_favor_upstream_only_for_overlapping_edits(self):
+        self.check_renamed_edits("fork head\n")
+
+    def test_divergent_renames_with_occupied_destination_stop_before_push(self):
+        original = (self.work / "lines").read_bytes()
+        base = self.change(self.fork, {"lines": None, "z-fork": original})
+        self.change(self.up, {"lines": None, "a-upstream": original,
+                              "z-fork": "independent upstream addition\n"})
+        with self.assertRaisesRegex(SyncError, "Ambiguous rename"):
+            self.run_sync()
+        self.assertEqual(self.refs(), (base, None))
+        self.assertEqual(self.api.method, [])
+
     def test_rename_rename_and_modify_delete(self):
         original = (self.work / "old").read_bytes()
         self.change(self.fork, {"old": None, "fork-name": original, "shared": "fork edits",

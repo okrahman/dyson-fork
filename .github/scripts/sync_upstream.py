@@ -116,32 +116,61 @@ def merge_tree(git, base, source, favor=False):
         if not path:
             break
         paths.add(path)
-    kinds = set()
+    conflicts = []
     for count in fields:
         if not count:
             break
         related = [next(fields) for _ in range(int(count))]
         kind, _message = next(fields), next(fields)
         if kind.startswith(b"CONFLICT"):
-            kinds.add(kind)
+            conflicts.append((kind, related))
             paths.update(related)
     if proc.returncode and not paths:
         raise SyncError("Git reported a conflict without paths; manual review required")
-    return tree, paths, kinds
+    return tree, paths, conflicts
 
 
-def resolve_structural(git, tree, paths, kinds, source):
+def rename_blobs(git, revision, names):
+    entries = git.run("ls-tree", "-z", revision, "--", *names).stdout
+    blobs = {}
+    for record in filter(None, entries.split(b"\0")):
+        metadata, name = record.split(b"\t", 1)
+        if metadata.split()[1] != b"blob":
+            raise SyncError("Non-blob in divergent rename; manual review required")
+        blobs[name] = metadata
+    return blobs
+
+
+def resolve_structural(git, tree, paths, conflicts, base, source):
     supported = {b"CONFLICT (modify/delete)", b"CONFLICT (rename/delete)",
                  b"CONFLICT (rename/rename)", b"CONFLICT (distinct modes)",
                  b"CONFLICT (file/directory)", b"CONFLICT (distinct types)"}
+    kinds = {kind for kind, _ in conflicts}
     if not kinds or kinds - supported:
         raise SyncError("Unsupported conflict; manual review required: " + ascii(sorted(kinds)))
+    keep = set()
+    for kind, names in conflicts:
+        if kind != b"CONFLICT (rename/rename)":
+            continue
+        if len(names) != 3 or len(set(names)) != 3:
+            raise SyncError("Ambiguous rename paths; manual review required")
+        _, fork_name, upstream_name = names
+        # Git reports the original, fork destination and upstream destination.
+        # For a one-to-two rename, ort writes the merged blob at both destinations.
+        # Verify ownership and the merged entries before dropping the fork name.
+        merged = rename_blobs(git, tree, names)
+        if (rename_blobs(git, base, names).keys() != {fork_name}
+                or rename_blobs(git, source, names).keys() != {upstream_name}
+                or merged.keys() != {fork_name, upstream_name}
+                or merged[fork_name] != merged[upstream_name]):
+            raise SyncError("Ambiguous rename ownership or content; manual review required")
+        keep.add(upstream_name)
     # Replace only the unresolved structural paths. The favored merge already
     # preserved clean edits elsewhere, including independent hunks in text files.
     git.run("read-tree", tree)
     removals = set()
     additions = bytearray()
-    for name in sorted(paths):
+    for name in sorted(paths - keep):
         path = os.fsdecode(name)
         entry = git.run("ls-tree", "-z", source, "--", path).stdout
         if entry:
@@ -181,9 +210,9 @@ def plan(git, base, source):
     tree, paths, _ = merge_tree(git, base, source)
     if not paths:
         return "clean merge", merge_commit(git, tree, base, source), set()
-    tree, remaining, kinds = merge_tree(git, base, source, favor=True)
+    tree, remaining, conflicts = merge_tree(git, base, source, favor=True)
     if remaining:
-        tree, displaced = resolve_structural(git, tree, remaining, kinds, source)
+        tree, displaced = resolve_structural(git, tree, remaining, conflicts, base, source)
         paths.update(displaced)
     return "review", merge_commit(git, tree, base, source), paths
 
