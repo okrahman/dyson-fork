@@ -78,6 +78,7 @@ jobs:
       - name: Recheck and apply the tested plan
         env:
           GH_TOKEN: ${{ github.token }}
+          LINEAR_READ_TOKEN: ${{ needs.prepare.outputs.mode == 'review' && secrets.LINEAR_READ_TOKEN || '' }}
           EXPECTED_MODE: ${{ needs.prepare.outputs.mode }}
           EXPECTED_BASE: ${{ needs.prepare.outputs.base }}
           EXPECTED_SOURCE: ${{ needs.prepare.outputs.source }}
