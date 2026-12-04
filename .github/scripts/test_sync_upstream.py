@@ -1,0 +1,480 @@
+"""Run directly with Python 3. Only disposable local Git remotes are used."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from sync_upstream import (BASE, CANDIDATE_REF, FORK, REVIEW, SCRIPT, VALIDATION_WORKFLOW, WORKFLOW, Git, GitHub,
+                           Remote, SyncError, apply, expected_plan, main, prepare, verify_driver)
+
+
+def cmd(cwd, *args):
+    return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=Tester",
+                           "-c", "user.email=test@example.invalid", "-C", str(cwd), *args],
+                          capture_output=True, check=True).stdout
+
+
+class Pulls:
+    def __init__(self):
+        self.row = None
+        self.closed = None
+        self.next_number = 1
+        self.url = "https://example.invalid/review"
+        self.method = []
+
+    def current(self):
+        if self.row:
+            self.row["head"]["sha"] = self.git.refs(self.origin)[1]
+        return self.row
+
+    # Exercise the production find/update/create/verify logic with an in-memory HTTP transport.
+    def api(self, endpoint, payload=None, method="GET"):
+        if method == "GET":
+            if "state=closed" in endpoint:
+                return [self.closed] if self.closed else []
+            return [self.current()] if self.row else []
+        self.method.append(method)
+        if method == "POST":
+            assert self.row is None
+            self.row = {"number": self.next_number, "merged_at": None, "html_url": self.url,
+                        "head": {"sha": None, "ref": REVIEW, "repo": {"full_name": self.repo}},
+                        "base": {"ref": BASE, "repo": {"full_name": self.repo}}}
+            self.next_number += 1
+        if payload.get("state") == "closed":
+            self.closed, self.row = self.row, None
+        else:
+            if payload.get("state") == "open":
+                self.row, self.closed = self.closed, None
+            self.row.update({k: payload[k] for k in ("title", "body")})
+        return self.row
+
+
+class ForkSync(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.work = self.root / "fixture"
+        self.up = self.root / "upstream.git"
+        self.fork = self.root / "fork.git"
+        for bare in (self.up, self.fork):
+            cmd(self.root, "init", "--bare", "--template=", "-b", BASE, str(bare))
+        cmd(self.root, "init", "--template=", "-b", BASE, str(self.work))
+        self.put("shared", "initial\n")
+        self.put("lines", "base\n" + "gap\n" * 10 + "base\n")
+        self.put("old", "renamed content\n" * 12)
+        self.put("binary", b"one\x00")
+        self.commit("base")
+        for dest in (self.fork, self.up):
+            cmd(self.work, "push", str(dest), "HEAD:master")
+        cmd(self.work, "branch", "upstream")
+        self.git = Git(self.root)
+        self.origin = Remote(str(self.fork))
+        self.upstream = Remote(str(self.up))
+        self.prs = GitHub("owner/fork")
+        self.api = Pulls()
+        self.api.git, self.api.origin, self.api.repo = self.git, self.origin, self.prs.repo
+        self.prs.api = self.api.api
+
+    def put(self, path, data):
+        file = self.work / path
+        file.parent.mkdir(exist_ok=True, parents=True)
+        file.write_bytes(data if isinstance(data, bytes) else data.encode())
+
+    def commit(self, message):
+        cmd(self.work, "add", "-A")
+        cmd(self.work, "commit", "-qm", message)
+        return cmd(self.work, "rev-parse", "HEAD").decode().strip()
+
+    def change(self, dest, changes):
+        cmd(self.work, "switch", BASE if dest == self.fork else "upstream")
+        for path, data in changes.items():
+            if data is None:
+                (self.work / path).unlink()
+            else:
+                self.put(path, data)
+        oid = self.commit("apply fixture changes")
+        cmd(self.work, "push", str(dest), "HEAD:master")
+        return oid
+
+    def run_sync(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            candidate = prepare(self.git, self.origin, self.upstream, self.prs, Path(directory) / "candidate.bundle")
+        return apply(self.git, self.origin, self.upstream, self.prs, candidate)
+
+    def refs(self):
+        return self.git.refs(self.origin)
+
+    def test_prepare_bundles_the_exact_candidate_without_publishing(self):
+        base = self.change(self.fork, {"local": "keep"})
+        source = self.change(self.up, {"remote": "up"})
+        bundle = self.root / "sync-candidate.bundle"
+        candidate = prepare(self.git, self.origin, self.upstream, self.prs, bundle)
+        self.assertEqual((candidate.mode, candidate.base, candidate.source, candidate.review),
+                         ("clean merge", base, source, ""))
+        self.assertEqual(self.refs(), (base, None))
+        self.assertEqual(self.api.method, [])
+        self.assertEqual(self.git.sha("rev-parse", "--is-bare-repository"), "true")
+        self.assertEqual(cmd(self.root, "bundle", "list-heads", str(bundle)).decode().strip(),
+                         f"{candidate.target} {CANDIDATE_REF}")
+        checkout = self.root / "candidate"
+        cmd(self.root, "clone", "--quiet", "--branch", CANDIDATE_REF.removeprefix("refs/heads/"), str(bundle), str(checkout))
+        self.assertEqual(cmd(checkout, "rev-parse", "HEAD").decode().strip(), candidate.target)
+        self.assertEqual((checkout / "local").read_text(), "keep")
+        self.assertEqual((checkout / "remote").read_text(), "up")
+        fresh = self.root / "apply"
+        fresh.mkdir()
+        self.assertEqual(apply(Git(fresh), self.origin, self.upstream, self.prs, candidate), "clean merge")
+        self.assertEqual(self.refs(), (candidate.target, None))
+
+    def test_cli_round_trip_and_read_only_upstream_probe(self):
+        original = self.refs()
+        source = self.change(self.up, {"remote": "up"})
+        bundle = self.root / "sync-candidate.bundle"
+        output = self.root / "github-output"
+        env = dict(GITHUB_REPOSITORY=FORK, GITHUB_REF="refs/heads/master", GITHUB_OUTPUT=str(output),
+                   GH_TOKEN="unused-fork-token", UPSTREAM_READ_TOKEN="unused-upstream-token")
+        with (patch.dict(os.environ, env), patch("sync_upstream.Remote", side_effect=[self.origin, self.upstream]),
+              patch("sync_upstream.GitHub", return_value=self.prs), patch("sync_upstream.verify_driver") as trust,
+              patch.object(sys, "argv", [SCRIPT, "prepare", str(bundle)])):
+            main()
+            self.assertEqual(trust.call_args.args[1], original[0])
+        expected = dict(mode="fast-forward", base=original[0], source=source, target=source, review="")
+        self.assertEqual(dict(line.split("=", 1) for line in output.read_text().splitlines()), expected)
+        with (patch.dict(os.environ, env), patch("sync_upstream.Remote", side_effect=[self.origin, self.upstream]),
+              patch("sync_upstream.verify_driver") as trust, patch("sync_upstream.GitHub") as prs,
+              patch.object(sys, "argv", [SCRIPT, "verify-upstream"])):
+            main()
+            self.assertEqual(trust.call_args.args[1], original[0])
+            prs.assert_not_called()
+        self.assertEqual(self.refs(), original)
+        self.assertEqual(self.api.method, [])
+        apply_env = env | {"EXPECTED_" + key.upper(): value for key, value in expected.items()}
+        with (patch.dict(os.environ, apply_env), patch("sync_upstream.Remote", side_effect=[self.origin, self.upstream]),
+              patch("sync_upstream.GitHub", return_value=self.prs), patch("sync_upstream.verify_driver") as trust,
+              patch.object(sys, "argv", [SCRIPT, "apply"])):
+            main()
+            self.assertEqual(trust.call_args.args[1], original[0])
+        self.assertEqual(self.refs(), (source, None))
+        self.assertEqual(self.api.method, [])
+
+    def test_prepare_cli_failure_emits_no_plan_or_bundle(self):
+        original = self.refs()
+        source = self.change(self.up, {"remote": "up"})
+        bundle = self.root / "sync-candidate.bundle"
+        output = self.root / "github-output"
+        env = dict(GITHUB_REPOSITORY=FORK, GITHUB_REF="refs/heads/master", GITHUB_OUTPUT=str(output),
+                   GH_TOKEN="unused-fork-token", UPSTREAM_READ_TOKEN="unused-upstream-token")
+        with (patch.dict(os.environ, env), patch("sync_upstream.Remote", side_effect=[self.origin, self.upstream]),
+              patch("sync_upstream.GitHub", return_value=self.prs),
+              patch("sync_upstream.verify_driver", side_effect=SyncError("Untrusted revision")),
+              patch.object(sys, "argv", [SCRIPT, "prepare", str(bundle)]), self.assertRaisesRegex(SyncError, "Untrusted")):
+            main()
+        self.assertEqual(output.read_text(), "")
+        self.assertFalse(bundle.exists())
+        self.assertEqual(self.refs(), original)
+        self.assertNotEqual(original[0], source)
+        self.assertEqual(self.api.method, [])
+
+    def test_apply_rejects_invalid_or_missing_explicit_plan_fields(self):
+        values = dict(EXPECTED_MODE="fast-forward", EXPECTED_BASE="a" * 40, EXPECTED_SOURCE="b" * 40,
+                      EXPECTED_TARGET="b" * 40, EXPECTED_REVIEW="")
+        for field, replacement in (("EXPECTED_MODE", "clean"), ("EXPECTED_TARGET", "HEAD"),
+                                   ("EXPECTED_REVIEW", "fork/master")):
+            with self.subTest(field=field), patch.dict(os.environ, values | {field: replacement}):
+                with self.assertRaisesRegex(SyncError, "Invalid prepared sync plan"):
+                    expected_plan()
+        del values["EXPECTED_REVIEW"]
+        with patch.dict(os.environ, values, clear=True), self.assertRaisesRegex(SyncError, "EXPECTED_REVIEW"):
+            expected_plan()
+
+    def test_apply_rejects_drift_in_every_field_before_any_mutation(self):
+        base = self.change(self.fork, {"shared": "ours"})
+        self.change(self.up, {"shared": "theirs"})
+        bundle = self.root / "sync-candidate.bundle"
+        candidate = prepare(self.git, self.origin, self.upstream, self.prs, bundle)
+        self.assertEqual(candidate.mode, "review")
+        self.assertFalse(bundle.exists())
+        for field in candidate._fields:
+            with self.subTest(field=field):
+                wrong = candidate._replace(**{field: "included" if field == "mode" else "e" * 40})
+                with self.assertRaisesRegex(SyncError, rf"changed since prepare \({field}\)"):
+                    apply(self.git, self.origin, self.upstream, self.prs, wrong)
+                self.assertEqual(self.refs(), (base, None))
+                self.assertEqual(self.api.method, [])
+
+    def test_apply_re_fetches_upstream_before_publishing(self):
+        self.change(self.up, {"remote": "up"})
+        candidate = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle")
+
+        def upstream_advances():
+            self.change(self.up, {"remote": "advanced"})
+
+        with (patch.object(self.prs, "current", side_effect=upstream_advances),
+              self.assertRaisesRegex(SyncError, "Upstream branch moved while planning")):
+            apply(self.git, self.origin, self.upstream, self.prs, candidate)
+        self.assertEqual(self.refs(), (candidate.base, None))
+        self.assertEqual(self.api.method, [])
+
+    def test_apply_refuses_upstream_drift_since_prepare(self):
+        self.change(self.up, {"remote": "up"})
+        candidate = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle")
+        self.change(self.up, {"remote": "advanced"})
+        with self.assertRaisesRegex(SyncError, r"changed since prepare \(source, target\)"):
+            apply(self.git, self.origin, self.upstream, self.prs, candidate)
+        self.assertEqual(self.refs(), (candidate.base, None))
+        self.assertEqual(self.api.method, [])
+
+    def check_queued_automation_drift(self, path):
+        event = self.change(self.fork, {
+            SCRIPT: "trusted script",
+            WORKFLOW: "trusted sync workflow",
+            VALIDATION_WORKFLOW: "trusted validation workflow",
+        })
+        base = self.change(self.fork, {"local": "unrelated"})
+        self.change(self.up, {"remote": "up"})
+        with patch.dict(os.environ, GITHUB_SHA=event):
+            candidate = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle", verify_driver)
+            self.assertEqual(candidate.base, base)
+            changed = self.change(self.fork, {path: "replacement"})
+            with self.assertRaisesRegex(SyncError, "Sync automation changed"):
+                prepare(self.git, self.origin, self.upstream, self.prs, self.root / "bad.bundle", verify_driver)
+            with self.assertRaisesRegex(SyncError, "Sync automation changed"):
+                apply(self.git, self.origin, self.upstream, self.prs, candidate, verify_driver)
+        self.assertEqual(self.refs(), (changed, None))
+        self.assertFalse((self.root / "bad.bundle").exists())
+        self.assertEqual(self.api.method, [])
+
+    def test_queued_driver_must_match_in_both_phases(self):
+        self.check_queued_automation_drift(SCRIPT)
+
+    def test_queued_sync_workflow_must_match_in_both_phases(self):
+        self.check_queued_automation_drift(WORKFLOW)
+
+    def test_queued_validation_workflow_must_match_in_both_phases(self):
+        self.check_queued_automation_drift(VALIDATION_WORKFLOW)
+
+    def test_noop_and_fast_forward(self):
+        self.assertEqual(self.run_sync(), "included")
+        tip = self.change(self.up, {"public": "up"})
+        self.assertEqual(self.run_sync(), "fast-forward")
+        self.assertEqual(self.refs(), (tip, None))
+        self.assertEqual(self.run_sync(), "included")
+        self.assertEqual(self.api.method, [])
+
+    def test_clean_divergence_preserves_factory(self):
+        base = self.change(self.fork, {"crates/core/src/factory/admission.rs": "fork"})
+        src = self.change(self.up, {"upstream-only": "new"})
+        self.assertEqual(self.run_sync(), "clean merge")
+        tip, review = self.refs()
+        self.assertIsNone(review)
+        self.assertEqual(self.git.sha("show", "-s", "--format=%P", tip), f"{base} {src}")
+        self.assertEqual(cmd(self.fork, "show", tip + ":crates/core/src/factory/admission.rs"), b"fork")
+        self.assertEqual(self.run_sync(), "included")
+
+    def test_conflict_binary_unusual_path_and_independent_hunk(self):
+        weird = 'tab\t"newline\n`code`'
+        base = self.change(self.fork, {"lines": "ours\n" + "gap\n" * 10 + "keep ours\n",
+                                     "binary": b"our\x00", weird: "ours", "fork-only": "keep"})
+        src = self.change(self.up, {"lines": "theirs\n" + "gap\n" * 10 + "base\n",
+                                   "binary": b"their\x00", weird: "theirs"})
+        self.assertEqual(self.run_sync(), "review")
+        self.assertEqual(base, self.refs()[0])
+        tip = self.refs()[1]
+        self.assertEqual(cmd(self.fork, "show", tip + ":lines"), b"theirs\n" + b"gap\n" * 10 + b"keep ours\n")
+        self.assertEqual(cmd(self.fork, "show", tip + ":binary"), b"their\x00")
+        self.assertEqual(cmd(self.fork, "show", tip + ":fork-only"), b"keep")
+        body = self.api.row["body"]
+        for substring in [src, base, '"binary"', '"lines"', '\\t', '\\n']:
+            self.assertIn(substring, body)
+        self.assertEqual(self.run_sync(), "review")
+        self.assertEqual(tip, self.refs()[1])
+        self.assertEqual(self.api.method, ["POST"])
+        self.change(self.up, {"new upstream file": "second source"})
+        self.assertEqual(self.run_sync(), "review")
+        self.assertNotEqual(tip, self.refs()[1])
+        self.assertEqual(self.api.method, ["POST", "PATCH"])
+        cmd(self.work, "fetch", str(self.fork), f"refs/heads/{REVIEW}")
+        cmd(self.work, "push", str(self.fork), "FETCH_HEAD:refs/heads/master")
+        self.assertEqual(self.run_sync(), "included")
+        self.assertIsNone(self.api.row)
+
+    def check_renamed_edits(self, fork_head):
+        gap = "gap\n" * 10
+        base = self.change(self.fork, {"lines": None, "z-fork": fork_head + gap + "fork tail\n"})
+        source = self.change(self.up, {"lines": None, "a-upstream": "upstream head\n" + gap + "base\n"})
+        self.assertEqual(self.run_sync(), "review")
+        default, tip = self.refs()
+        self.assertEqual(default, base)
+        self.assertEqual(cmd(self.fork, "show", tip + ":a-upstream"),
+                         ("upstream head\n" + gap + "fork tail\n").encode())
+        self.assertEqual(cmd(self.fork, "ls-tree", tip, "lines", "z-fork"), b"")
+        self.assertEqual(self.git.sha("show", "-s", "--format=%P", tip), f"{base} {source}")
+        self.assertEqual(self.api.row["body"].split("\n\n")[-1].splitlines(),
+                         ['    "a-upstream"', '    "lines"', '    "z-fork"'])
+
+    def test_divergent_renames_keep_disjoint_edits(self):
+        self.check_renamed_edits("base\n")
+
+    def test_divergent_renames_favor_upstream_only_for_overlapping_edits(self):
+        self.check_renamed_edits("fork head\n")
+
+    def test_divergent_renames_with_occupied_destination_stop_before_push(self):
+        original = (self.work / "lines").read_bytes()
+        base = self.change(self.fork, {"lines": None, "z-fork": original})
+        self.change(self.up, {"lines": None, "a-upstream": original,
+                              "z-fork": "independent upstream addition\n"})
+        with self.assertRaisesRegex(SyncError, "Ambiguous rename"):
+            self.run_sync()
+        self.assertEqual(self.refs(), (base, None))
+        self.assertEqual(self.api.method, [])
+
+    def test_rename_rename_and_modify_delete(self):
+        original = (self.work / "old").read_bytes()
+        self.change(self.fork, {"old": None, "fork-name": original, "shared": "fork edits",
+                               "unrelated": "retain"})
+        self.change(self.up, {"old": None, "up-name": original, "shared": None})
+        self.assertEqual(self.run_sync(), "review")
+        tip = self.refs()[1]
+        self.assertEqual(cmd(self.fork, "show", tip + ":up-name"), original)
+        self.assertEqual(cmd(self.fork, "ls-tree", tip, "old", "fork-name", "shared"), b"")
+        self.assertIn('"fork-name"', self.api.row["body"])
+        self.assertIn('"up-name"', self.api.row["body"])
+        self.assertEqual(cmd(self.fork, "show", tip + ":unrelated"), b"retain")
+
+    def test_rename_delete_in_both_directions(self):
+        original = (self.work / "old").read_bytes()
+        self.change(self.fork, {"shared": None, "from-fork": "initial\n", "old": None})
+        self.change(self.up, {"shared": None, "old": None, "from-upstream": original})
+        self.assertEqual(self.run_sync(), "review")
+        tip = self.refs()[1]
+        self.assertEqual(cmd(self.fork, "ls-tree", tip, "from-fork", "old", "shared"), b"")
+        self.assertEqual(cmd(self.fork, "show", tip + ":from-upstream"), original)
+
+    def test_directory_file_in_both_directions(self):
+        self.change(self.fork, {"A": "ours", "B/file": "ours", "keep": "ours"})
+        self.change(self.up, {"A/file": "theirs", "B": "theirs"})
+        self.assertEqual(self.run_sync(), "review")
+        tip = self.refs()[1]
+        for path, expected in [("A/file", b"theirs"), ("B", b"theirs"), ("keep", b"ours")]:
+            self.assertEqual(cmd(self.fork, "show", tip + ":" + path), expected)
+        self.assertEqual(cmd(self.fork, "ls-tree", tip, "B/file"), b"")
+        self.assertIn('"B/file"', self.api.row["body"])
+
+    def test_reuses_closed_unmerged_review(self):
+        self.change(self.fork, {"shared": "ours"})
+        self.change(self.up, {"shared": "theirs"})
+        self.run_sync()
+        self.prs.close(self.api.row)
+        self.run_sync()
+        self.assertEqual(self.api.method, ["POST", "PATCH", "PATCH"])
+        self.assertEqual(self.api.row["number"], 1)
+
+    def test_concurrent_default_update_at_push(self):
+        self.change(self.fork, {"local": "ours"})
+        self.change(self.up, {"remote": "theirs"})
+        push = self.git.push
+        def other_writer(remote, ref, new, old):
+            self.winner = self.change(self.fork, {"third": "concurrent"})
+            return push(remote, ref, new, old)
+        self.git.push = other_writer
+        with self.assertRaises(SyncError):
+            self.run_sync()
+        self.assertEqual(self.refs(), (self.winner, None))
+        self.assertEqual(self.api.method, [])
+
+    def test_default_rewind_even_when_push_would_fast_forward(self):
+        initial = self.refs()[0]
+        self.change(self.fork, {"local": "ours"})
+        self.change(self.up, {"remote": "theirs"})
+        push = self.git.push
+        def rewind(remote, ref, new, old):
+            cmd(self.fork, "update-ref", "refs/heads/master", initial, old)
+            return push(remote, ref, new, old)
+        self.git.push = rewind
+        with self.assertRaises(SyncError):
+            self.run_sync()
+        self.assertEqual(self.refs(), (initial, None))
+
+    def test_review_race_and_manual_commit(self):
+        base = self.change(self.fork, {"shared": "local"})
+        self.change(self.up, {"shared": "remote"})
+        push = self.git.push
+        def review_race(remote, ref, new, old):
+            cmd(self.fork, "update-ref", f"refs/heads/{REVIEW}", base)
+            return push(remote, ref, new, old)
+        self.git.push = review_race
+        with self.assertRaises(SyncError):
+            self.run_sync()
+        self.assertEqual(self.refs(), (base, base))
+        self.git.push = push
+        with self.assertRaisesRegex(SyncError, "unmanaged"):
+            self.run_sync()
+        self.assertEqual(self.api.method, [])
+
+    def test_rejected_default_push(self):
+        base = self.refs()[0]
+        self.change(self.up, {"shared": "new"})
+        hook = self.fork / "hooks" / "pre-receive"
+        hook.parent.mkdir()
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o700)
+        with self.assertRaises(SyncError):
+            self.run_sync()
+        self.assertEqual(self.refs(), (base, None))
+        self.assertEqual(self.api.method, [])
+
+    def test_default_moves_during_review_publication(self):
+        base = self.change(self.fork, {"shared": "ours"})
+        self.change(self.up, {"shared": "theirs"})
+        publish = self.prs.publish
+        def concurrent_update(*args):
+            publish(*args)
+            self.winner = self.change(self.fork, {"factory": "keep it"})
+        self.prs.publish = concurrent_update
+        with self.assertRaisesRegex(SyncError, "during PR publication"):
+            self.run_sync()
+        self.assertIn(base, self.api.row["body"])
+        self.assertEqual(self.refs()[0], self.winner)
+        self.prs.publish = publish
+        self.assertEqual(self.run_sync(), "review")
+        self.assertIn(self.winner, self.api.row["body"])
+        self.assertEqual(cmd(self.fork, "show", self.refs()[1] + ":factory"), b"keep it")
+        self.assertEqual(self.api.method, ["POST", "PATCH"])
+
+    def test_symlink_conflict_uses_upstream_file_without_following_link(self):
+        (self.work / "link").symlink_to(self.root / "outside")
+        base = self.change(self.fork, {"fork-only": "ours"})
+        self.change(self.up, {"link": "upstream file"})
+        self.assertEqual(self.run_sync(), "review")
+        self.assertEqual(self.refs()[0], base)
+        tip = self.refs()[1]
+        self.assertEqual(cmd(self.fork, "show", tip + ":link"), b"upstream file")
+        self.assertEqual(cmd(self.fork, "ls-tree", tip, "link").split()[0], b"100644")
+        self.assertFalse((self.root / "outside").exists())
+
+    def test_pr_denial_then_retry(self):
+        base = self.change(self.fork, {"shared": "ours"})
+        self.change(self.up, {"shared": "theirs"})
+        publish = self.prs.publish
+        def deny(*args):
+            raise SyncError("PR creation denied")
+        self.prs.publish = deny
+        with self.assertRaisesRegex(SyncError, "denied"):
+            self.run_sync()
+        old_refs = self.refs()
+        self.assertEqual(base, old_refs[0])
+        self.prs.publish = publish
+        self.assertEqual(self.run_sync(), "review")
+        self.assertEqual(self.refs(), old_refs)
+        self.assertEqual(self.api.method, ["POST"])
+        self.api.row["body"] = "maintainer PR"
+        with self.assertRaisesRegex(SyncError, "unmanaged"):
+            self.run_sync()
+
+
+if __name__ == "__main__":
+    unittest.main()
