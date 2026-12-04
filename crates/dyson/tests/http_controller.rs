@@ -137,8 +137,8 @@ struct BlockingLlmClient {
 }
 
 struct ToolThenRecordMessagesLlm {
-    calls: Arc<std::sync::atomic::AtomicUsize>,
-    seen: Arc<std::sync::Mutex<Vec<Vec<Message>>>>,
+    calls: std::sync::atomic::AtomicUsize,
+    seen: tokio::sync::mpsc::UnboundedSender<Vec<Message>>,
 }
 
 struct CaptureToolsLlm {
@@ -191,7 +191,7 @@ impl LlmClient for ToolThenRecordMessagesLlm {
         _config: &CompletionConfig,
     ) -> dyson_core::error::Result<StreamResponse> {
         let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.seen.lock().unwrap().push(messages.to_vec());
+        let _ = self.seen.send(messages.to_vec());
         let events = if call == 0 {
             vec![
                 Ok(StreamEvent::ToolUseStart {
@@ -201,7 +201,11 @@ impl LlmClient for ToolThenRecordMessagesLlm {
                 Ok(StreamEvent::ToolUseComplete {
                     id: "call_queued_midturn".to_string(),
                     name: "bash".to_string(),
-                    input: serde_json::json!({"command": "sleep 1; echo tool done"}),
+                    input: serde_json::json!({"command": concat!(
+                        "set -e; touch queued-tool-started; ",
+                        "while [[ -f queued-tool-started && ! -f queued-tool-release ]]; do sleep 0.01; done; ",
+                        "test -f queued-tool-release; echo tool done"
+                    )}),
                 }),
                 Ok(StreamEvent::MessageComplete {
                     stop_reason: StopReason::ToolUse,
@@ -2147,13 +2151,12 @@ async fn post_turn_while_busy_enqueues_instead_of_409() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_turn_is_admitted_before_next_llm_iteration_after_tool_batch() {
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (seen, mut iterations) = tokio::sync::mpsc::unbounded_channel();
     let r = rig_with_auth_and_client(
         Arc::new(DangerousNoAuth),
         Box::new(ToolThenRecordMessagesLlm {
-            calls: Arc::clone(&calls),
-            seen: Arc::clone(&seen),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            seen,
         }),
     )
     .await;
@@ -2167,13 +2170,16 @@ async fn queued_turn_is_admitted_before_next_llm_iteration_after_tool_batch() {
         .await;
     assert_eq!(first.status(), StatusCode::ACCEPTED);
 
-    for _ in 0..100 {
-        if calls.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
-            break;
+    // Wait for the actual tool and hold it open until the follow-up is queued.
+    let programs = r.workspace_dir.path().join("programs");
+    let started = programs.join("queued-tool-started");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    })
+    .await
+    .expect("first LLM iteration should start the tool");
 
     let queued = r
         .post_json(
@@ -2185,20 +2191,21 @@ async fn queued_turn_is_admitted_before_next_llm_iteration_after_tool_batch() {
     let queued_body = body_json(queued).await;
     assert_eq!(queued_body["queued"], true);
 
-    for _ in 0..200 {
-        if calls.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    iterations
+        .try_recv()
+        .expect("first LLM call should be recorded");
     assert!(
-        calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
-        "tool batch should complete and trigger the next LLM iteration"
+        matches!(
+            iterations.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "the next LLM iteration must wait for the tool"
     );
+    std::fs::write(programs.join("queued-tool-release"), "").expect("release the tool");
 
-    let seen = seen.lock().unwrap();
-    let second_iteration = seen
-        .get(1)
+    let second_iteration = tokio::time::timeout(Duration::from_secs(10), iterations.recv())
+        .await
+        .expect("tool batch should complete and trigger the next LLM iteration")
         .expect("second LLM call should have been recorded");
     let follow_up_pos = second_iteration.iter().position(|message| {
         message.role == dyson_core::message::Role::User
@@ -2211,10 +2218,11 @@ async fn queued_turn_is_admitted_before_next_llm_iteration_after_tool_batch() {
     });
     let tool_result_pos = second_iteration.iter().position(|message| {
         message.role == dyson_core::message::Role::User
-            && message
-                .content
-                .iter()
-                .any(|block| matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "call_queued_midturn"))
+            && message.content.iter().any(|block| {
+                matches!(block, ContentBlock::ToolResult {
+                    tool_use_id, content, is_error: false
+                } if tool_use_id == "call_queued_midturn" && content.contains("tool done"))
+            })
     });
 
     assert!(
