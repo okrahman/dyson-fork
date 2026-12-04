@@ -1,10 +1,14 @@
 """Run directly with Python 3. Only disposable local Git remotes are used."""
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from sync_upstream import BASE, Git, GitHub, Remote, REVIEW, SyncError, sync
+from sync_upstream import (BASE, CANDIDATE_REF, FORK, REVIEW, SCRIPT, WORKFLOW, Git, GitHub,
+                           Remote, SyncError, apply, expected_plan, main, prepare, verify_driver)
 
 
 def cmd(cwd, *args):
@@ -97,10 +101,148 @@ class ForkSync(unittest.TestCase):
         return oid
 
     def run_sync(self):
-        return sync(self.git, self.origin, self.upstream, self.prs)
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            candidate = prepare(self.git, self.origin, self.upstream, self.prs, Path(directory) / "candidate.bundle")
+        return apply(self.git, self.origin, self.upstream, self.prs, candidate)
 
     def refs(self):
         return self.git.refs(self.origin)
+
+    def test_prepare_bundles_the_exact_candidate_without_publishing(self):
+        base = self.change(self.fork, {"local": "keep"})
+        source = self.change(self.up, {"remote": "up"})
+        bundle = self.root / "sync-candidate.bundle"
+        candidate = prepare(self.git, self.origin, self.upstream, self.prs, bundle)
+        self.assertEqual((candidate.mode, candidate.base, candidate.source, candidate.review),
+                         ("clean merge", base, source, ""))
+        self.assertEqual(self.refs(), (base, None))
+        self.assertEqual(self.api.method, [])
+        self.assertEqual(self.git.sha("rev-parse", "--is-bare-repository"), "true")
+        self.assertEqual(cmd(self.root, "bundle", "list-heads", str(bundle)).decode().strip(),
+                         f"{candidate.target} {CANDIDATE_REF}")
+        checkout = self.root / "candidate"
+        cmd(self.root, "clone", "--quiet", "--branch", CANDIDATE_REF.removeprefix("refs/heads/"), str(bundle), str(checkout))
+        self.assertEqual(cmd(checkout, "rev-parse", "HEAD").decode().strip(), candidate.target)
+        self.assertEqual((checkout / "local").read_text(), "keep")
+        self.assertEqual((checkout / "remote").read_text(), "up")
+        fresh = self.root / "apply"
+        fresh.mkdir()
+        self.assertEqual(apply(Git(fresh), self.origin, self.upstream, self.prs, candidate), "clean merge")
+        self.assertEqual(self.refs(), (candidate.target, None))
+
+    def test_cli_round_trip_and_read_only_upstream_probe(self):
+        original = self.refs()
+        source = self.change(self.up, {"remote": "up"})
+        bundle = self.root / "sync-candidate.bundle"
+        output = self.root / "github-output"
+        env = dict(GITHUB_REPOSITORY=FORK, GITHUB_REF="refs/heads/master", GITHUB_OUTPUT=str(output),
+                   GH_TOKEN="unused-fork-token", UPSTREAM_READ_TOKEN="unused-upstream-token")
+        with (patch.dict(os.environ, env), patch("sync_upstream.Remote", side_effect=[self.origin, self.upstream]),
+              patch("sync_upstream.GitHub", return_value=self.prs), patch("sync_upstream.verify_driver") as trust,
+              patch.object(sys, "argv", [SCRIPT, "prepare", str(bundle)])):
+            main()
+            self.assertEqual(trust.call_args.args[1], original[0])
+        expected = dict(mode="fast-forward", base=original[0], source=source, target=source, review="")
+        self.assertEqual(dict(line.split("=", 1) for line in output.read_text().splitlines()), expected)
+        with (patch.dict(os.environ, env), patch("sync_upstream.Remote", side_effect=[self.origin, self.upstream]),
+              patch("sync_upstream.verify_driver") as trust, patch("sync_upstream.GitHub") as prs,
+              patch.object(sys, "argv", [SCRIPT, "verify-upstream"])):
+            main()
+            self.assertEqual(trust.call_args.args[1], original[0])
+            prs.assert_not_called()
+        self.assertEqual(self.refs(), original)
+        self.assertEqual(self.api.method, [])
+        apply_env = env | {"EXPECTED_" + key.upper(): value for key, value in expected.items()}
+        with (patch.dict(os.environ, apply_env), patch("sync_upstream.Remote", side_effect=[self.origin, self.upstream]),
+              patch("sync_upstream.GitHub", return_value=self.prs), patch("sync_upstream.verify_driver") as trust,
+              patch.object(sys, "argv", [SCRIPT, "apply"])):
+            main()
+            self.assertEqual(trust.call_args.args[1], original[0])
+        self.assertEqual(self.refs(), (source, None))
+        self.assertEqual(self.api.method, [])
+
+    def test_prepare_cli_failure_emits_no_plan_or_bundle(self):
+        original = self.refs()
+        source = self.change(self.up, {"remote": "up"})
+        bundle = self.root / "sync-candidate.bundle"
+        output = self.root / "github-output"
+        env = dict(GITHUB_REPOSITORY=FORK, GITHUB_REF="refs/heads/master", GITHUB_OUTPUT=str(output),
+                   GH_TOKEN="unused-fork-token", UPSTREAM_READ_TOKEN="unused-upstream-token")
+        with (patch.dict(os.environ, env), patch("sync_upstream.Remote", side_effect=[self.origin, self.upstream]),
+              patch("sync_upstream.GitHub", return_value=self.prs),
+              patch("sync_upstream.verify_driver", side_effect=SyncError("Untrusted revision")),
+              patch.object(sys, "argv", [SCRIPT, "prepare", str(bundle)]), self.assertRaisesRegex(SyncError, "Untrusted")):
+            main()
+        self.assertEqual(output.read_text(), "")
+        self.assertFalse(bundle.exists())
+        self.assertEqual(self.refs(), original)
+        self.assertNotEqual(original[0], source)
+        self.assertEqual(self.api.method, [])
+
+    def test_apply_rejects_invalid_or_missing_explicit_plan_fields(self):
+        values = dict(EXPECTED_MODE="fast-forward", EXPECTED_BASE="a" * 40, EXPECTED_SOURCE="b" * 40,
+                      EXPECTED_TARGET="b" * 40, EXPECTED_REVIEW="")
+        for field, replacement in (("EXPECTED_MODE", "clean"), ("EXPECTED_TARGET", "HEAD"),
+                                   ("EXPECTED_REVIEW", "fork/master")):
+            with self.subTest(field=field), patch.dict(os.environ, values | {field: replacement}):
+                with self.assertRaisesRegex(SyncError, "Invalid prepared sync plan"):
+                    expected_plan()
+        del values["EXPECTED_REVIEW"]
+        with patch.dict(os.environ, values, clear=True), self.assertRaisesRegex(SyncError, "EXPECTED_REVIEW"):
+            expected_plan()
+
+    def test_apply_rejects_drift_in_every_field_before_any_mutation(self):
+        base = self.change(self.fork, {"shared": "ours"})
+        self.change(self.up, {"shared": "theirs"})
+        bundle = self.root / "sync-candidate.bundle"
+        candidate = prepare(self.git, self.origin, self.upstream, self.prs, bundle)
+        self.assertEqual(candidate.mode, "review")
+        self.assertFalse(bundle.exists())
+        for field in candidate._fields:
+            with self.subTest(field=field):
+                wrong = candidate._replace(**{field: "included" if field == "mode" else "e" * 40})
+                with self.assertRaisesRegex(SyncError, rf"changed since prepare \({field}\)"):
+                    apply(self.git, self.origin, self.upstream, self.prs, wrong)
+                self.assertEqual(self.refs(), (base, None))
+                self.assertEqual(self.api.method, [])
+
+    def test_apply_re_fetches_upstream_before_publishing(self):
+        self.change(self.up, {"remote": "up"})
+        candidate = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle")
+
+        def upstream_advances():
+            self.change(self.up, {"remote": "advanced"})
+
+        with (patch.object(self.prs, "current", side_effect=upstream_advances),
+              self.assertRaisesRegex(SyncError, "Upstream branch moved while planning")):
+            apply(self.git, self.origin, self.upstream, self.prs, candidate)
+        self.assertEqual(self.refs(), (candidate.base, None))
+        self.assertEqual(self.api.method, [])
+
+    def test_apply_refuses_upstream_drift_since_prepare(self):
+        self.change(self.up, {"remote": "up"})
+        candidate = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle")
+        self.change(self.up, {"remote": "advanced"})
+        with self.assertRaisesRegex(SyncError, r"changed since prepare \(source, target\)"):
+            apply(self.git, self.origin, self.upstream, self.prs, candidate)
+        self.assertEqual(self.refs(), (candidate.base, None))
+        self.assertEqual(self.api.method, [])
+
+    def test_queued_driver_and_workflow_must_match_in_both_phases(self):
+        event = self.change(self.fork, {SCRIPT: "trusted script", WORKFLOW: "trusted workflow"})
+        base = self.change(self.fork, {"local": "unrelated"})
+        self.change(self.up, {"remote": "up"})
+        with patch.dict(os.environ, GITHUB_SHA=event):
+            candidate = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle", verify_driver)
+            self.assertEqual(candidate.base, base)
+            changed = self.change(self.fork, {WORKFLOW: "replacement"})
+            with self.assertRaisesRegex(SyncError, "Sync automation changed"):
+                apply(self.git, self.origin, self.upstream, self.prs, candidate, verify_driver)
+            with self.assertRaisesRegex(SyncError, "Sync automation changed"):
+                prepare(self.git, self.origin, self.upstream, self.prs, self.root / "bad.bundle", verify_driver)
+        self.assertEqual(self.refs(), (changed, None))
+        self.assertFalse((self.root / "bad.bundle").exists())
+        self.assertEqual(self.api.method, [])
 
     def test_noop_and_fast_forward(self):
         self.assertEqual(self.run_sync(), "included")

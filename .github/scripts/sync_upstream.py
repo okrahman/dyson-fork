@@ -1,14 +1,18 @@
 """Daily fork sync. Only Git objects enter the merge, never an upstream worktree."""
+import argparse
 import base64
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple
 from urllib.parse import urlencode
 
 
+FORK = "okrahman/dyson-fork"
 BASE = "master"
 REVIEW = "automation/upstream-sync-review"
 MARKER = "<!-- managed: daily-upstream-sync -->"
@@ -17,10 +21,22 @@ BOT = "github-actions[bot]"
 EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 SCRIPT = ".github/scripts/sync_upstream.py"
 WORKFLOW = ".github/workflows/sync-upstream.yml"
+CANDIDATE_REF = "refs/heads/sync-candidate"
+DIRECT_MODES = {"fast-forward", "clean merge"}
+MODES = DIRECT_MODES | {"included", "review"}
+OID = re.compile(r"[0-9a-f]{40}")
 
 
 class SyncError(Exception):
     pass
+
+
+class SyncPlan(NamedTuple):
+    mode: str
+    base: str
+    source: str
+    target: str
+    review: str
 
 
 class Remote:
@@ -277,15 +293,19 @@ class GitHub:
         self.api(f"/{pr['number']}", {"state": "closed"}, "PATCH")
 
 
-def sync(git, origin, upstream, prs, check_driver=None):
+def fetch_inputs(git, origin, upstream, check_driver):
     base, review = git.refs(origin)
     source, _ = git.refs(upstream)
     git.fetch(origin, BASE, base)
     if check_driver:
         check_driver(git, base)
     git.fetch(upstream, BASE, source)
+    return base, source, review
+
+
+def collect_plan(git, origin, upstream, prs, check_driver):
+    base, source, review = fetch_inputs(git, origin, upstream, check_driver)
     mode, target, paths = plan(git, base, source)
-    print(f"{mode}: fork={base} upstream={source} candidate={target}", flush=True)
     if review:
         git.fetch(origin, REVIEW, review)
         check_review_tip(git, review)
@@ -299,8 +319,36 @@ def sync(git, origin, upstream, prs, check_driver=None):
                     for path in sorted(paths))
     if len(body.encode()) > 65000:
         raise SyncError("The complete path list exceeds the GitHub PR body limit; manual review required")
-    if git.refs(origin) != (base, review):
+    return SyncPlan(mode, base, source, target, review or ""), previous, body
+
+
+def verify_refs(git, origin, upstream, candidate):
+    if git.refs(origin) != (candidate.base, candidate.review or None):
         raise SyncError("Fork or review branch moved while planning; rerun")
+    if git.refs(upstream)[0] != candidate.source:
+        raise SyncError("Upstream branch moved while planning; rerun")
+
+
+def prepare(git, origin, upstream, prs, bundle, check_driver=None):
+    candidate, _, _ = collect_plan(git, origin, upstream, prs, check_driver)
+    verify_refs(git, origin, upstream, candidate)
+    if os.path.lexists(bundle):
+        raise SyncError("Candidate bundle output already exists; rerun with a fresh path")
+    if candidate.mode in DIRECT_MODES:
+        git.run("update-ref", CANDIDATE_REF, candidate.target)
+        git.run("bundle", "create", str(bundle.resolve()), CANDIDATE_REF)
+    return candidate
+
+
+def apply(git, origin, upstream, prs, expected, check_driver=None):
+    candidate, previous, body = collect_plan(git, origin, upstream, prs, check_driver)
+    if candidate != expected:
+        changed = [field for field in candidate._fields if getattr(candidate, field) != getattr(expected, field)]
+        raise SyncError("Sync plan changed since prepare (" + ", ".join(changed) + "); rerun")
+    mode, base, source, target, review = candidate
+    review = review or None
+    verify_refs(git, origin, upstream, candidate)
+    print(f"{mode}: fork={base} upstream={source} candidate={target}", flush=True)
     if mode == "review":
         if target != review:
             git.push(origin, REVIEW, target, review)
@@ -326,19 +374,53 @@ def sync(git, origin, upstream, prs, check_driver=None):
 def verify_driver(git, base):
     # The workflow fetched the script at its event SHA. A delayed run may use a
     # newer fork base only while its trusted workflow and driver still match.
+    event = os.environ.get("GITHUB_SHA", "")
+    if not OID.fullmatch(event) or not git.ancestor(event, base):
+        raise SyncError("Expected the trusted event revision in the fork default branch history")
     for path in (SCRIPT, WORKFLOW):
-        if git.sha("rev-parse", f"{base}:{path}") != git.sha("rev-parse", f"{os.environ['GITHUB_SHA']}:{path}"):
+        entry = git.run("ls-tree", event, "--", path).stdout
+        if (not entry.startswith((b"100644 blob ", b"100755 blob "))
+                or entry != git.run("ls-tree", base, "--", path).stdout):
             raise SyncError("Sync automation changed since this run was queued; use a new run")
 
 
+def expected_plan():
+    try:
+        expected = SyncPlan(*(os.environ["EXPECTED_" + field.upper()] for field in SyncPlan._fields))
+    except KeyError as exc:
+        raise SyncError(f"Missing prepared plan field: {exc.args[0]}") from exc
+    if (expected.mode not in MODES or any(not OID.fullmatch(oid)
+                                        for oid in (expected.base, expected.source, expected.target))
+            or (expected.review and not OID.fullmatch(expected.review))):
+        raise SyncError("Invalid prepared sync plan")
+    return expected
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    actions.add_parser("prepare").add_argument("bundle", type=Path)
+    actions.add_parser("apply")
+    actions.add_parser("verify-upstream")
+    args = parser.parse_args()
+
     repo = os.environ["GITHUB_REPOSITORY"]
-    if repo != "okrahman/dyson-fork" or os.environ.get("GITHUB_REF") != f"refs/heads/{BASE}":
+    if repo != FORK or os.environ.get("GITHUB_REF") != f"refs/heads/{BASE}":
         raise SyncError("This workflow must run on the intended fork default branch")
     origin = Remote(f"https://github.com/{repo}.git", os.environ["GH_TOKEN"])
     source = Remote("https://github.com/JonCooperWorks/dyson.git")
     with tempfile.TemporaryDirectory() as directory:
-        sync(Git(directory), origin, source, GitHub(repo), verify_driver)
+        git = Git(directory)
+        if args.action == "prepare":
+            with open(os.environ["GITHUB_OUTPUT"], "a") as outputs:
+                candidate = prepare(git, origin, source, GitHub(repo), args.bundle, verify_driver)
+                for field, value in candidate._asdict().items():
+                    print(f"{field}={value}", file=outputs)
+        elif args.action == "apply":
+            apply(git, origin, source, GitHub(repo), expected_plan(), verify_driver)
+        else:
+            _, tip, _ = fetch_inputs(git, origin, source, verify_driver)
+            print(f"Verified readable upstream {BASE} at {tip}")
 
 
 if __name__ == "__main__":
