@@ -12,21 +12,75 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  sync:
+  prepare:
     if: github.repository == 'okrahman/dyson-fork' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      base: ${{ steps.plan.outputs.base }}
+      source: ${{ steps.plan.outputs.source }}
+      target: ${{ steps.plan.outputs.target }}
+      review: ${{ steps.plan.outputs.review }}
+      artifact_id: ${{ steps.bundle.outputs.artifact-id }}
+    steps:
+      - &load_driver
+        name: Load the trusted fork driver at the workflow revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/contents/.github/scripts/sync_upstream.py?ref=$GITHUB_SHA" \
+            --header 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/sync_upstream.py"
+      - name: Plan upstream integration
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I "$RUNNER_TEMP/sync_upstream.py" prepare "$RUNNER_TEMP/sync-candidate.bundle"
+      - name: Upload clean candidate
+        id: bundle
+        if: steps.plan.outputs.mode == 'fast-forward' || steps.plan.outputs.mode == 'clean merge'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sync-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sync-candidate.bundle
+          if-no-files-found: error
+          retention-days: 1
+
+  candidate_ci:
+    needs: prepare
+    if: needs.prepare.outputs.mode == 'fast-forward' || needs.prepare.outputs.mode == 'clean merge'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      candidate_sha: ${{ needs.prepare.outputs.target }}
+      candidate_artifact_id: ${{ needs.prepare.outputs.artifact_id }}
+
+  publish:
+    needs: [prepare, candidate_ci]
+    if: >-
+      !cancelled() && github.repository == 'okrahman/dyson-fork' && github.ref == 'refs/heads/master' &&
+      needs.prepare.result == 'success' &&
+      (((needs.prepare.outputs.mode == 'fast-forward' || needs.prepare.outputs.mode == 'clean merge') &&
+        needs.candidate_ci.result == 'success') ||
+       ((needs.prepare.outputs.mode == 'included' || needs.prepare.outputs.mode == 'review') &&
+        needs.candidate_ci.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
       pull-requests: write
     steps:
-      - name: Load the trusted fork driver at the workflow revision
+      - *load_driver
+      - name: Recheck and apply the tested plan
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/contents/.github/scripts/sync_upstream.py?ref=$GITHUB_SHA" \
-            --header 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/sync_upstream.py"
-      - name: Integrate upstream Git objects
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 -I "$RUNNER_TEMP/sync_upstream.py"
+          EXPECTED_MODE: ${{ needs.prepare.outputs.mode }}
+          EXPECTED_BASE: ${{ needs.prepare.outputs.base }}
+          EXPECTED_SOURCE: ${{ needs.prepare.outputs.source }}
+          EXPECTED_TARGET: ${{ needs.prepare.outputs.target }}
+          EXPECTED_REVIEW: ${{ needs.prepare.outputs.review }}
+        run: python3 -I "$RUNNER_TEMP/sync_upstream.py" apply

@@ -1,12 +1,27 @@
 name: ci
 
 on:
+  workflow_call:
+    inputs:
+      candidate_sha:
+        description: Commit exported by the sync planner
+        required: true
+        type: string
+      candidate_artifact_id:
+        description: Immutable bundle artifact in this workflow run
+        required: true
+        type: string
   pull_request:
   push:
     branches: [master]
 
 permissions:
   contents: read
+
+# The reusable workflow keeps its caller's event. A scheduled or manual sync
+# must fail closed if its candidate inputs are missing.
+env:
+  SYNC_CANDIDATE: ${{ inputs.candidate_sha != '' || inputs.candidate_artifact_id != '' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -18,6 +33,48 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        if: env.SYNC_CANDIDATE == 'false'
+        with:
+          persist-credentials: false
+      - &validate_candidate
+        name: Validate sync candidate identifiers
+        if: env.SYNC_CANDIDATE == 'true'
+        shell: bash
+        working-directory: .
+        env:
+          EXPECTED_SHA: ${{ inputs.candidate_sha }}
+          ARTIFACT_ID: ${{ inputs.candidate_artifact_id }}
+        run: |
+          [[ $EXPECTED_SHA =~ ^[0-9a-f]{40}$ && $ARTIFACT_ID =~ ^[1-9][0-9]*$ ]]
+      - &download_candidate
+        name: Download the planned bundle
+        if: env.SYNC_CANDIDATE == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ inputs.candidate_artifact_id }}
+          path: ${{ runner.temp }}/sync-input
+          merge-multiple: true
+      - &checkout_candidate
+        name: Check out the exact sync candidate
+        if: env.SYNC_CANDIDATE == 'true'
+        shell: bash
+        working-directory: .
+        env:
+          EXPECTED_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          bundle="$RUNNER_TEMP/sync-input/sync-candidate.bundle"
+          shopt -s nullglob dotglob
+          workspace_files=(*)
+          (( ${#workspace_files[@]} == 0 ))
+          files=("$RUNNER_TEMP"/sync-input/*)
+          [[ ${#files[@]} == 1 && ${files[0]} == "$bundle" && -f $bundle && ! -L $bundle ]]
+          git init --quiet --template= .
+          git bundle verify "$bundle"
+          [[ $(git bundle list-heads "$bundle") == "$EXPECTED_SHA refs/heads/sync-candidate" ]]
+          git -c fetch.fsckObjects=true fetch --no-tags --no-recurse-submodules "$bundle" refs/heads/sync-candidate
+          [[ $(git rev-parse 'FETCH_HEAD^{commit}') == "$EXPECTED_SHA" ]]
+          git checkout --detach --no-recurse-submodules "$EXPECTED_SHA"
+          [[ $(git rev-parse HEAD) == "$EXPECTED_SHA" ]]
       - name: Use non-interactive GitHub transport for Cargo dependencies
         run: |
           git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
@@ -26,10 +83,12 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        if: env.SYNC_CANDIDATE == 'false'
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
+          cache: ${{ env.SYNC_CANDIDATE == 'false' && 'npm' || '' }}
+          token: ${{ env.SYNC_CANDIDATE == 'false' && github.server_url == 'https://github.com' && github.token || '' }}
           cache-dependency-path: crates/dyson/src/controller/http/web/package-lock.json
       - name: Install frontend dependencies
         working-directory: crates/dyson/src/controller/http/web
@@ -49,10 +108,17 @@ jobs:
         working-directory: crates/dyson/src/controller/http/web
     steps:
       - uses: actions/checkout@v4
+        if: env.SYNC_CANDIDATE == 'false'
+        with:
+          persist-credentials: false
+      - *validate_candidate
+      - *download_candidate
+      - *checkout_candidate
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
+          cache: ${{ env.SYNC_CANDIDATE == 'false' && 'npm' || '' }}
+          token: ${{ env.SYNC_CANDIDATE == 'false' && github.server_url == 'https://github.com' && github.token || '' }}
           cache-dependency-path: crates/dyson/src/controller/http/web/package-lock.json
       - run: npm ci --no-audit --no-fund
       - run: npm test
