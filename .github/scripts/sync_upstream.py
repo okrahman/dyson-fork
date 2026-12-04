@@ -21,6 +21,7 @@ BOT = "github-actions[bot]"
 EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 SCRIPT = ".github/scripts/sync_upstream.py"
 WORKFLOW = ".github/workflows/sync-upstream.yml"
+VALIDATION_WORKFLOW = ".github/workflows/ci.yml"
 CANDIDATE_REF = "refs/heads/sync-candidate"
 DIRECT_MODES = {"fast-forward", "clean merge"}
 MODES = DIRECT_MODES | {"included", "review"}
@@ -373,15 +374,15 @@ def apply(git, origin, upstream, prs, expected, check_driver=None):
 
 def verify_driver(git, base):
     # The workflow fetched the script at its event SHA. A delayed run may use a
-    # newer fork base only while its trusted workflow and driver still match.
+    # newer fork base only while its trusted automation and validation policy match.
     event = os.environ.get("GITHUB_SHA", "")
     if not OID.fullmatch(event) or not git.ancestor(event, base):
         raise SyncError("Expected the trusted event revision in the fork default branch history")
-    for path in (SCRIPT, WORKFLOW):
+    for path in (SCRIPT, WORKFLOW, VALIDATION_WORKFLOW):
         entry = git.run("ls-tree", event, "--", path).stdout
         if (not entry.startswith((b"100644 blob ", b"100755 blob "))
                 or entry != git.run("ls-tree", base, "--", path).stdout):
-            raise SyncError("Sync automation changed since this run was queued; use a new run")
+            raise SyncError(f"Sync automation changed since this run was queued ({path}); use a new run")
 
 
 def expected_plan():

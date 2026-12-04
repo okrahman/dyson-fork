@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sync_upstream import (BASE, CANDIDATE_REF, FORK, REVIEW, SCRIPT, WORKFLOW, Git, GitHub,
+from sync_upstream import (BASE, CANDIDATE_REF, FORK, REVIEW, SCRIPT, VALIDATION_WORKFLOW, WORKFLOW, Git, GitHub,
                            Remote, SyncError, apply, expected_plan, main, prepare, verify_driver)
 
 
@@ -228,21 +228,34 @@ class ForkSync(unittest.TestCase):
         self.assertEqual(self.refs(), (candidate.base, None))
         self.assertEqual(self.api.method, [])
 
-    def test_queued_driver_and_workflow_must_match_in_both_phases(self):
-        event = self.change(self.fork, {SCRIPT: "trusted script", WORKFLOW: "trusted workflow"})
+    def check_queued_automation_drift(self, path):
+        event = self.change(self.fork, {
+            SCRIPT: "trusted script",
+            WORKFLOW: "trusted sync workflow",
+            VALIDATION_WORKFLOW: "trusted validation workflow",
+        })
         base = self.change(self.fork, {"local": "unrelated"})
         self.change(self.up, {"remote": "up"})
         with patch.dict(os.environ, GITHUB_SHA=event):
             candidate = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle", verify_driver)
             self.assertEqual(candidate.base, base)
-            changed = self.change(self.fork, {WORKFLOW: "replacement"})
-            with self.assertRaisesRegex(SyncError, "Sync automation changed"):
-                apply(self.git, self.origin, self.upstream, self.prs, candidate, verify_driver)
+            changed = self.change(self.fork, {path: "replacement"})
             with self.assertRaisesRegex(SyncError, "Sync automation changed"):
                 prepare(self.git, self.origin, self.upstream, self.prs, self.root / "bad.bundle", verify_driver)
+            with self.assertRaisesRegex(SyncError, "Sync automation changed"):
+                apply(self.git, self.origin, self.upstream, self.prs, candidate, verify_driver)
         self.assertEqual(self.refs(), (changed, None))
         self.assertFalse((self.root / "bad.bundle").exists())
         self.assertEqual(self.api.method, [])
+
+    def test_queued_driver_must_match_in_both_phases(self):
+        self.check_queued_automation_drift(SCRIPT)
+
+    def test_queued_sync_workflow_must_match_in_both_phases(self):
+        self.check_queued_automation_drift(WORKFLOW)
+
+    def test_queued_validation_workflow_must_match_in_both_phases(self):
+        self.check_queued_automation_drift(VALIDATION_WORKFLOW)
 
     def test_noop_and_fast_forward(self):
         self.assertEqual(self.run_sync(), "included")
