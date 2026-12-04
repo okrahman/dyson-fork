@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sync_upstream import (BASE, CANDIDATE_REF, FORK, REVIEW, SCRIPT, VALIDATION_WORKFLOW, WORKFLOW, Git, GitHub,
+from sync_upstream import (BASE, FACTORY_PROJECT, CANDIDATE_REF, FORK, REVIEW, SCRIPT, VALIDATION_WORKFLOW, WORKFLOW, Git, GitHub,
                            Remote, SyncError, apply, expected_plan, main, prepare, verify_driver)
 
 
@@ -75,6 +75,7 @@ class ForkSync(unittest.TestCase):
         self.origin = Remote(str(self.fork))
         self.upstream = Remote(str(self.up))
         self.prs = GitHub("owner/fork")
+        self.prs.metadata = lambda suffix="": [] if suffix else None
         self.api = Pulls()
         self.api.git, self.api.origin, self.api.repo = self.git, self.origin, self.prs.repo
         self.prs.api = self.api.api
@@ -265,7 +266,8 @@ class ForkSync(unittest.TestCase):
         self.assertEqual(self.run_sync(), "included")
         self.assertEqual(self.api.method, [])
 
-    def test_clean_divergence_preserves_factory(self):
+    @patch("sync_upstream.conflict_report", side_effect=AssertionError("clean sync requested conflict context"))
+    def test_clean_divergence_preserves_factory(self, report):
         base = self.change(self.fork, {"crates/core/src/factory/admission.rs": "fork"})
         src = self.change(self.up, {"upstream-only": "new"})
         self.assertEqual(self.run_sync(), "clean merge")
@@ -288,7 +290,7 @@ class ForkSync(unittest.TestCase):
         self.assertEqual(cmd(self.fork, "show", tip + ":binary"), b"their\x00")
         self.assertEqual(cmd(self.fork, "show", tip + ":fork-only"), b"keep")
         body = self.api.row["body"]
-        for substring in [src, base, '"binary"', '"lines"', '\\t', '\\n']:
+        for substring in ['Touched changed fork lines within "lines" lines 1–1', "Overlapping lines in the original merge", "Fork side\n    ours", "Upstream side\n    theirs", "-ours", "+theirs", "+keep ours", "combined entry", "Factory impact needs review", tip, src, base, '"binary"', '"lines"', '\\t', '\\n']:
             self.assertIn(substring, body)
         self.assertEqual(self.run_sync(), "review")
         self.assertEqual(tip, self.refs()[1])
@@ -313,8 +315,10 @@ class ForkSync(unittest.TestCase):
                          ("upstream head\n" + gap + "fork tail\n").encode())
         self.assertEqual(cmd(self.fork, "ls-tree", tip, "lines", "z-fork"), b"")
         self.assertEqual(self.git.sha("show", "-s", "--format=%P", tip), f"{base} {source}")
-        self.assertEqual(self.api.row["body"].split("\n\n")[-1].splitlines(),
-                         ['    "a-upstream"', '    "lines"', '    "z-fork"'])
+        for path in ('"a-upstream"', '"lines"', '"z-fork"'):
+            self.assertIn(path, self.api.row["body"])
+        self.assertIn("fork tail", self.api.row["body"])
+        self.assertIn('"z-fork" — removed', self.api.row["body"])
 
     def test_divergent_renames_keep_disjoint_edits(self):
         self.check_renamed_edits("base\n")
@@ -363,6 +367,52 @@ class ForkSync(unittest.TestCase):
             self.assertEqual(cmd(self.fork, "show", tip + ":" + path), expected)
         self.assertEqual(cmd(self.fork, "ls-tree", tip, "B/file"), b"")
         self.assertIn('"B/file"', self.api.row["body"])
+
+    def test_report_linear_context_and_visibility(self):
+        self.change(self.fork, {"shared": "fork"})
+        cmd(self.work, "commit", "--amend", "-qm", "OMA-24 retain ledger")
+        cmd(self.work, "push", "--force", str(self.fork), "HEAD:master")
+        self.change(self.up, {"shared": "upstream"})
+        issue = dict(identifier="OMA-24", title="Factory ledger", url="https://linear.app/test/issue/OMA-24",
+                     project={"id": FACTORY_PROJECT}, description="## Acceptance criteria\n- Keep ledger\n## Notes\nprivate note")
+        def metadata(suffix=""):
+            if suffix:
+                return [{"number": 42, "title": "OMA-25 scope", "body": ""}]
+            return visibility
+        self.prs.metadata = metadata
+        for visibility in ({"visibility": "private"}, {"visibility": "public"}, None):
+            with (patch.dict(os.environ, LINEAR_READ_TOKEN="fake"),
+                  patch("sync_upstream.read_json", return_value={"data": {"issue": issue}}) as lookup):
+                self.assertEqual(self.run_sync(), "review")
+                body = self.api.row["body"]
+                self.assertIn("commit mentions OMA-24", body)
+                self.assertIn("#42", body)
+                self.assertIn("mentions OMA-25", body)
+                self.assertIn("Factory impact needs review", body)
+                self.assertNotIn("private note", body)
+                if visibility == {"visibility": "private"}:
+                    self.assertIn("Keep ledger", body)
+                    self.assertEqual(lookup.call_count, 2)
+                else:
+                    lookup.assert_not_called()
+                    self.assertNotIn("Keep ledger", body)
+        visibility = {"visibility": "private"}
+        with patch.dict(os.environ, LINEAR_READ_TOKEN="fake"), patch("sync_upstream.read_json", return_value=None):
+            self.assertEqual(self.run_sync(), "review")
+            self.assertIn("Factory impact needs review", self.api.row["body"])
+            self.assertNotIn("Keep ledger", self.api.row["body"])
+
+    def test_report_budget_keeps_all_paths(self):
+        changes = {f"file-{n}": "ours\n" for n in range(8)}
+        self.change(self.fork, changes)
+        self.change(self.up, dict.fromkeys(changes, "theirs\n"))
+        with patch("sync_upstream.BODY_LIMIT", 2500):
+            self.assertEqual(self.run_sync(), "review")
+        body = self.api.row["body"]
+        self.assertLessEqual(len(body.encode()), 2500)
+        self.assertIn("omitted for size", body)
+        for name in changes:
+            self.assertIn(f'"{name}"', body)
 
     def test_reuses_closed_unmerged_review(self):
         self.change(self.fork, {"shared": "ours"})
