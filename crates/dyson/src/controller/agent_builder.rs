@@ -25,14 +25,39 @@ pub async fn build_agent(
     registry: &ClientRegistry,
     channel_id: Option<&str>,
 ) -> dyson_core::error::Result<crate::agent::Agent> {
-    if mode == AgentMode::Public {
+    build_agent_with_cyber(
+        settings,
+        controller_prompt,
+        mode,
+        client,
+        registry,
+        channel_id,
+        None,
+    )
+    .await
+}
+
+/// Build an agent from settings, optionally wiring the shared Dyson Cyber
+/// runtime when `settings.cyber.enabled` is true.
+pub async fn build_agent_with_cyber(
+    settings: &Settings,
+    controller_prompt: Option<&str>,
+    mode: AgentMode,
+    client: crate::agent::rate_limiter::RateLimitedHandle<Box<dyn crate::llm::LlmClient>>,
+    registry: &ClientRegistry,
+    channel_id: Option<&str>,
+    cyber: Option<std::sync::Arc<crate::cyber::CyberRuntime>>,
+) -> dyson_core::error::Result<crate::agent::Agent> {
+    if mode == AgentMode::Public && !settings.cyber.enabled {
         let ch = channel_id.unwrap_or("unknown");
         return build_public_agent(settings, controller_prompt, client, ch);
     }
 
-    // --- Private agent: full tools, workspace, dreams ---
+    // --- Private / Cyber agent ---
 
     let workspace = crate::workspace::create_workspace(&settings.workspace)?;
+    let workspace_root =
+        crate::util::resolve_tilde(settings.workspace.connection_string.expose());
 
     let mut agent_settings = settings.agent.clone();
 
@@ -50,23 +75,52 @@ pub async fn build_agent(
     let workspace: crate::workspace::WorkspaceHandle =
         std::sync::Arc::new(tokio::sync::RwLock::new(workspace));
 
-    let nudge_interval = {
+    let nudge_interval = if settings.cyber.enabled {
+        0
+    } else {
         let ws = workspace.read().await;
         ws.nudge_interval()
     };
 
-    let sandbox =
+    let base_sandbox =
         crate::sandbox::create_sandbox(&settings.sandbox, settings.sandbox_bypass.clone());
-    let skills = {
-        let ws = workspace.read().await;
-        crate::skill::create_skills(
-            settings,
-            Some(&**ws),
-            std::sync::Arc::clone(&sandbox),
-            Some(std::sync::Arc::clone(&workspace)),
-            registry,
-        )
-        .await
+
+    let (skills, sandbox) = if settings.cyber.enabled {
+        let (skills, remote_http_mcp_tools) = {
+            let ws = workspace.read().await;
+            crate::skill::create_skills_with_cyber(
+                settings,
+                Some(&**ws),
+                std::sync::Arc::new(crate::sandbox::cyber::CyberSandbox::new(
+                    std::sync::Arc::clone(&base_sandbox),
+                    workspace_root.clone(),
+                    std::collections::HashSet::new(),
+                )),
+                Some(std::sync::Arc::clone(&workspace)),
+                registry,
+            )
+            .await
+        };
+        let cyber_sandbox: std::sync::Arc<dyn crate::sandbox::Sandbox> =
+            std::sync::Arc::new(crate::sandbox::cyber::CyberSandbox::new(
+                base_sandbox,
+                workspace_root,
+                remote_http_mcp_tools,
+            ));
+        (skills, cyber_sandbox)
+    } else {
+        let skills = {
+            let ws = workspace.read().await;
+            crate::skill::create_skills(
+                settings,
+                Some(&**ws),
+                std::sync::Arc::clone(&base_sandbox),
+                Some(std::sync::Arc::clone(&workspace)),
+                registry,
+            )
+            .await
+        };
+        (skills, base_sandbox)
     };
 
     let mut builder = crate::agent::Agent::builder(client, sandbox)
@@ -74,14 +128,19 @@ pub async fn build_agent(
         .settings(&agent_settings)
         .workspace(workspace)
         .nudge_interval(nudge_interval);
-    if let Some(transcriber) = crate::media::audio::create_transcriber(settings) {
+    if let Some(rt) = cyber.filter(|_| settings.cyber.enabled) {
+        builder = builder.cyber(rt);
+    }
+    if !settings.cyber.enabled
+        && let Some(transcriber) = crate::media::audio::create_transcriber(settings)
+    {
         builder = builder.transcriber(transcriber);
     }
 
-    // Create advisor if smartest_model is configured.
-    // Format: "provider_name/model" (e.g. "openrouter/glm-5", "claude/claude-opus-4-6").
-    // Skip if the advisor resolves to the same model the executor is already using.
-    if let Some(ref smartest_model) = settings.agent.smartest_model {
+    // Create advisor if smartest_model is configured (disabled in cyber mode).
+    if !settings.cyber.enabled
+        && let Some(ref smartest_model) = settings.agent.smartest_model
+    {
         if let Some((provider_name, advisor_model)) = smartest_model.split_once('/') {
             // Skip if the advisor is the currently loaded model.
             let is_same_model = settings.providers.get(provider_name).is_some_and(|pc| {

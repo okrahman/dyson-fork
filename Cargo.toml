@@ -4,6 +4,8 @@ members = [
     "crates/dyson",
     "crates/dyson-ast",
     "crates/dyson-core",
+    "crates/dyson-cyber",
+    "crates/dyson-cyber-ledger",
     "crates/dyson-dependency-analysis",
     "crates/dyson-harness",
     "crates/dyson-persistence",
@@ -15,21 +17,33 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-dyson-common = { git = "ssh://git@github.com/JonCooperWorks/dyson-common.git", tag = "v0.1.16" }
-dyson-telegram = { git = "ssh://git@github.com/JonCooperWorks/dyson-common.git", tag = "v0.1.16", features = ["file-api"] }
+dyson-common = { git = "ssh://git@github.com/JonCooperWorks/dyson-common.git", tag = "v0.1.17" }
+dyson-telegram = { git = "ssh://git@github.com/JonCooperWorks/dyson-common.git", tag = "v0.1.17", features = ["file-api"] }
+dyson-native-history = { git = "ssh://git@github.com/JonCooperWorks/dyson-common.git", tag = "v0.1.17" }
+dyson-identity-forwarder = { git = "ssh://git@github.com/JonCooperWorks/dyson-common.git", tag = "v0.1.17" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+hex = "0.4"
 ring = "0.17"
 sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+subtle = "2"
+tempfile = "3"
 thiserror = "2"
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", default-features = false, features = ["v4", "v7", "serde"] }
 async-trait = "0.1"
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"] }
+hyper-tungstenite = "0.30"
 ignore = "0.4"
+libc = "0.2"
 rand = "0.10"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["stream", "json", "query", "rustls-no-provider"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "sync", "time", "net", "io-util", "process", "signal"] }
 tree-sitter = "0.26"
 
 [workspace.lints.clippy]

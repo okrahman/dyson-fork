@@ -277,6 +277,8 @@ mod tests {
             current_chat_id: None,
             harness: crate::agent::task::TaskRuntime::default(),
             idempotency_key: None,
+            cyber_workspace: None,
+            cyber: None,
         };
 
         (ctx, tmp)
@@ -382,6 +384,8 @@ mod tests {
             current_chat_id: None,
             harness: crate::agent::task::TaskRuntime::default(),
             idempotency_key: None,
+            cyber_workspace: None,
+            cyber: None,
         };
 
         let tool = ExportConversationTool;

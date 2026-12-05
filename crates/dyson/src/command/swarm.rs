@@ -100,6 +100,7 @@ pub async fn run() -> Result<()> {
     let name = std::env::var("SWARM_NAME").unwrap_or_default();
     let instance_id = std::env::var(ENV_INSTANCE_ID).unwrap_or_default();
     let model = std::env::var("SWARM_MODEL").unwrap_or_default();
+    let cyber = dyson::cyber::is_cyber_env_enabled();
     // Optional builtin-tool allowlist.  Swarm only stamps this on the
     // env envelope when the operator picked a strict subset (or asked
     // for zero tools); when unset, dyson registers every builtin.
@@ -109,7 +110,18 @@ pub async fn run() -> Result<()> {
     let home_path = PathBuf::from(&home);
     std::fs::create_dir_all(&home_path)
         .map_err(|e| DysonError::Config(format!("create dyson home {home}: {e}")))?;
-    let workspace = home_path.join("workspace");
+    // In cyber mode, launchers expect the workspace at `/workspace` (overridable
+    // for tests via `DYSON_WORKSPACE`) while Dyson's control files stay in
+    // `DYSON_HOME` (`/var/lib/dyson`). Ordinary Dyson keeps `<home>/workspace`.
+    let workspace = if cyber {
+        std::env::var("DYSON_WORKSPACE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/workspace"))
+    } else {
+        home_path.join("workspace")
+    };
     std::fs::create_dir_all(&workspace)
         .map_err(|e| DysonError::Config(format!("create workspace {workspace:?}: {e}")))?;
     let chats = home_path.join("chats");
@@ -176,6 +188,7 @@ pub async fn run() -> Result<()> {
         instance_id: &instance_id,
         auth_block,
         tools: tools.as_deref(),
+        cyber,
     });
 
     let cfg_path = home_path.join("dyson.json");
@@ -183,6 +196,32 @@ pub async fn run() -> Result<()> {
         .map_err(|e| DysonError::Config(format!("serialize dyson.json: {e}")))?;
     std::fs::write(&cfg_path, cfg_bytes)
         .map_err(|e| DysonError::Config(format!("write {cfg_path:?}: {e}")))?;
+
+    if cyber {
+        let forwarder_bind = dyson_cyber::launcher_env::DEFAULT_FORWARDER_BIND;
+        dyson::cyber::spawn_identity_forwarder(
+            forwarder_bind,
+            (!proxy_url.is_empty()).then_some(proxy_url.as_str()),
+        );
+        if let Err(e) = dyson_cyber::launcher_env::write_launcher_env(
+            std::path::Path::new(dyson_cyber::launcher_env::DEFAULT_LAUNCHER_ENV),
+            &dyson_cyber::launcher_env::LauncherEnvConfig {
+                proxy_url: dyson_cyber::launcher_env::forwarder_llm_url(forwarder_bind),
+                proxy_token: None,
+                instance_id: (!instance_id.is_empty()).then(|| instance_id.clone()),
+            },
+        ) {
+            tracing::warn!(error = %e, "cyber: failed to write initial launcher.env");
+        }
+        if let Err(e) = dyson_cyber::launcher_env::write_mcp_servers(
+            std::path::Path::new(dyson_cyber::launcher_env::DEFAULT_MCP_CONFIG),
+            &serde_json::Map::new(),
+            dyson_cyber::launcher_env::normalize_swarm_llm_upstream(&proxy_url).as_deref(),
+            &dyson_cyber::launcher_env::forwarder_origin(forwarder_bind),
+        ) {
+            tracing::warn!(error = %e, "cyber: failed to write initial mcp-servers.json");
+        }
+    }
 
     // If swarm placed a configure-secret preseed file in the dyson
     // home before bringing the instance up, hash it into
@@ -208,7 +247,12 @@ pub async fn run() -> Result<()> {
     // harmless no-op.
     dyson::skill::mcp::elicitation::enable_ui();
 
-    dyson::swarm_state_sync::spawn_worker(workspace.clone(), chats.clone());
+    dyson::swarm_state_sync::spawn_worker_with_mode(
+        workspace.clone(),
+        chats.clone(),
+        cyber,
+        (!instance_id.is_empty()).then(|| instance_id.clone()),
+    );
 
     tracing::info!(
         bind = %bind,
@@ -326,6 +370,8 @@ struct SwarmConfigInputs<'a> {
     /// `Some(&[])` ⇒ write an explicit empty `tools: []` so the loader
     /// registers zero builtins.  `Some(&[..])` ⇒ register exactly those.
     tools: Option<&'a [String]>,
+    /// True when booted with `SWARM_CYBER=1`.
+    cyber: bool,
 }
 
 /// Render the dyson.json body for a swarm-mode boot.  Pure — no
@@ -345,6 +391,35 @@ fn build_swarm_config(inputs: SwarmConfigInputs<'_>) -> serde_json::Value {
             "models": [inputs.model_id]
         })
     };
+
+    if inputs.cyber {
+        let mut cyber_block = json!({ "enabled": true });
+        if !inputs.instance_id.is_empty() {
+            cyber_block["instance_id"] = json!(inputs.instance_id);
+        }
+        return json!({
+            "config_version": dyson::config::CONFIG_VERSION,
+            "providers": {
+                "openrouter": chat_block,
+            },
+            "agent": { "provider": "openrouter" },
+            "controllers": [
+                {
+                    "type": "http",
+                    "bind": inputs.bind,
+                    "auth": inputs.auth_block,
+                    "dangerous_no_tls": true
+                }
+            ],
+            "sandbox": { "cedar": { "mode": "audit" } },
+            "workspace": { "connection_string": inputs.workspace_str },
+            "chat_history": {
+                "backend": "disk",
+                "connection_string": inputs.chats_str
+            },
+            "cyber": cyber_block
+        });
+    }
 
     // Image generation provider — a second openrouter-typed entry
     // dedicated to the `image_generate` tool.  It rides the same
@@ -568,6 +643,7 @@ mod tests {
             instance_id: "inst-1",
             auth_block: json!({ "type": "dangerous_no_auth" }),
             tools: None,
+            cyber: false,
         })
     }
 
@@ -710,6 +786,7 @@ mod tests {
             instance_id: "",
             auth_block: json!({ "type": "dangerous_no_auth" }),
             tools: None,
+            cyber: false,
         });
         assert!(cfg["providers"]["openrouter-image"].is_null());
         assert!(cfg["agent"]["image_generation_provider"].is_null());
@@ -734,6 +811,7 @@ mod tests {
             instance_id: "inst-1",
             auth_block: json!({ "type": "dangerous_no_auth" }),
             tools: Some(&tools),
+            cyber: false,
         });
         assert_eq!(
             cfg["skills"]["builtin"]["tools"],
@@ -757,7 +835,38 @@ mod tests {
             instance_id: "inst-1",
             auth_block: json!({ "type": "dangerous_no_auth" }),
             tools: Some(&[]),
+            cyber: false,
         });
         assert_eq!(cfg["skills"]["builtin"]["tools"], json!([]));
+    }
+
+    #[test]
+    fn cyber_swarm_config_omits_subscriptions_image_and_telegram() {
+        let cfg = build_swarm_config(SwarmConfigInputs {
+            bind: "0.0.0.0:80",
+            proxy_url: "https://dyson.example.com/llm",
+            api_key: "swarm-token",
+            model_id: "swarm-cyber",
+            workspace_str: "/workspace",
+            chats_str: "/var/lib/dyson/chats",
+            instance_id: "inst-cyber",
+            auth_block: json!({ "type": "dangerous_no_auth" }),
+            tools: Some(&["bash".to_string()]),
+            cyber: true,
+        });
+        assert_eq!(cfg["cyber"]["enabled"], true);
+        assert_eq!(cfg["cyber"]["instance_id"], "inst-cyber");
+        assert!(cfg["providers"]["openrouter"].is_object());
+        assert!(cfg["providers"][CHATGPT_SUBSCRIPTION_PROVIDER].is_null());
+        assert!(cfg["providers"][CLAUDE_SUBSCRIPTION_PROVIDER].is_null());
+        assert!(cfg["providers"][IMAGE_PROVIDER_NAME].is_null());
+        assert!(cfg["agent"]["image_generation_provider"].is_null());
+        assert!(cfg["agent"]["image_generation_model"].is_null());
+        assert!(cfg["skills"].is_null());
+        let controllers = cfg["controllers"].as_array().unwrap();
+        assert_eq!(controllers.len(), 1);
+        assert_eq!(controllers[0]["type"], "http");
+        assert_eq!(cfg["workspace"]["connection_string"], "/workspace");
+        assert_eq!(cfg["chat_history"]["connection_string"], "/var/lib/dyson/chats");
     }
 }

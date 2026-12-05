@@ -686,6 +686,9 @@ impl SubagentSkill {
             let mut inner_subagent_tools: Vec<Arc<dyn Tool>> = Vec::new();
 
             for cfg in &builtin_configs {
+                if settings.cyber.enabled && !allowed(&cfg.name) {
+                    continue;
+                }
                 let inherited = filter_tools(parent_tools, &cfg.tools);
                 let inner_tool = SubagentTool::new(
                     cfg.clone(),
@@ -699,16 +702,18 @@ impl SubagentSkill {
                 inner_subagent_tools.push(Arc::new(inner_tool));
             }
 
-            // Inner coder shared by all orchestrators.
-            let inner_coder = CoderTool::new(
-                settings.agent.provider.clone(),
-                settings.agent.model.clone(),
-                registry.get_default(),
-                Arc::clone(&sandbox),
-                workspace.clone(),
-                parent_tools,
-            );
-            inner_subagent_tools.push(Arc::new(inner_coder));
+            // Inner coder shared by all orchestrators (omitted in cyber mode).
+            if !settings.cyber.enabled || allowed("coder") {
+                let inner_coder = CoderTool::new(
+                    settings.agent.provider.clone(),
+                    settings.agent.model.clone(),
+                    registry.get_default(),
+                    Arc::clone(&sandbox),
+                    workspace.clone(),
+                    parent_tools,
+                );
+                inner_subagent_tools.push(Arc::new(inner_coder));
+            }
 
             // Clone inner tools for all but the last orchestrator,
             // then move the vec into the final one to avoid an extra clone.

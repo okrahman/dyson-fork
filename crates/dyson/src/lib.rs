@@ -49,6 +49,7 @@ pub mod auth;
 pub mod chat_history;
 pub mod config;
 pub mod controller;
+pub mod cyber;
 pub mod export;
 pub mod feedback;
 pub mod http;

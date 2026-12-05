@@ -137,7 +137,7 @@ mod client_registry;
 pub use client_registry::ClientRegistry;
 
 mod agent_builder;
-pub use agent_builder::build_agent;
+pub use agent_builder::{build_agent, build_agent_with_cyber};
 
 mod runtime;
 pub use runtime::{

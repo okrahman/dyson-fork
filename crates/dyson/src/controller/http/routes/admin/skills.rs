@@ -27,6 +27,12 @@ pub(in super::super) async fn post_skill_install(
     if let Some(resp) = authorize_configure(req.headers(), state).await {
         return resp;
     }
+    if state.cyber_enabled() {
+        return json_status(
+            StatusCode::FORBIDDEN,
+            &serde_json::json!({ "error": "local skills are disabled in cyber mode" }),
+        );
+    }
     let body: InstallSkillAdminBody = match read_json_capped(req, MAX_SKILL_INSTALL_BODY).await {
         Ok(b) => b,
         Err(e) => return bad_request(&e),
@@ -69,6 +75,12 @@ pub(in super::super) async fn delete_skill(
 ) -> Resp {
     if let Some(resp) = authorize_configure(req.headers(), state).await {
         return resp;
+    }
+    if state.cyber_enabled() {
+        return json_status(
+            StatusCode::FORBIDDEN,
+            &serde_json::json!({ "error": "local skills are disabled in cyber mode" }),
+        );
     }
     let snapshot = state.settings_snapshot();
     let workspace = match open_workspace(&snapshot) {
@@ -116,10 +128,14 @@ pub(in super::super) async fn get_skills(
         Some(p) => p.to_path_buf(),
         None => return bad_request("config_path is not set"),
     };
-    let settings = match crate::config::loader::load_settings(Some(&path)) {
+    let mut settings = match crate::config::loader::load_settings(Some(&path)) {
         Ok(s) => s,
         Err(e) => return bad_request(&format!("load_settings: {e}")),
     };
+    if state.cyber_enabled() {
+        settings.cyber.enabled = true;
+        crate::config::loader::enforce_cyber_settings(&mut settings);
+    }
 
     let mut by_kind: Vec<serde_json::Value> = Vec::new();
     let mut mcp_listed: Vec<serde_json::Value> = Vec::new();
@@ -174,6 +190,11 @@ pub(in super::super) async fn get_skills(
     let mut mcp_probes: Vec<serde_json::Value> = Vec::new();
     for sk in &settings.skills {
         if let crate::config::SkillConfig::Mcp(cfg) = sk {
+            if state.cyber_enabled()
+                && matches!(cfg.transport, crate::config::McpTransportConfig::Stdio { .. })
+            {
+                continue;
+            }
             let mut skill = crate::skill::mcp::McpSkill::new(*cfg.clone());
             let result = skill.on_load().await;
             mcp_probes.push(match result {

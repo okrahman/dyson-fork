@@ -1,5 +1,8 @@
 //! Restore allowlisted durable state from Swarm.
-use super::{HttpState, Resp, authorize_configure, bad_request, json_ok, read_json_capped};
+use super::{
+    HttpState, Resp, authorize_configure, bad_request, json_ok, read_json_capped,
+    service_unavailable,
+};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use hyper::Request;
 use serde::Deserialize;
@@ -9,6 +12,11 @@ use std::path::{Component, Path, PathBuf};
 /// files at 5 MiB, so 8 MiB leaves JSON/base64 headroom without turning
 /// the admin surface into a bulk upload endpoint.
 const MAX_STATE_FILE_BODY: usize = 8 * 1024 * 1024;
+const MAX_STATE_FILE_BYTES: usize = 5 * 1024 * 1024;
+/// Cyber mode raises the restore cap to match sidecar's 32 MiB JSON / 16 MiB
+/// decoded cap for large run reports and native histories.
+const CYBER_MAX_STATE_FILE_BODY: usize = 32 * 1024 * 1024;
+const CYBER_MAX_STATE_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct RestoreStateFileBody {
@@ -33,7 +41,18 @@ pub(in super::super) async fn post_state_file(
     if let Some(resp) = authorize_configure(req.headers(), state).await {
         return resp;
     }
-    let body: RestoreStateFileBody = match read_json_capped(req, MAX_STATE_FILE_BODY).await {
+    let cyber_mode = state.cyber_enabled();
+    let max_body = if cyber_mode {
+        CYBER_MAX_STATE_FILE_BODY
+    } else {
+        MAX_STATE_FILE_BODY
+    };
+    let max_decoded = if cyber_mode {
+        CYBER_MAX_STATE_FILE_BYTES
+    } else {
+        MAX_STATE_FILE_BYTES
+    };
+    let body: RestoreStateFileBody = match read_json_capped(req, max_body).await {
         Ok(b) => b,
         Err(e) => return bad_request(&e),
     };
@@ -56,6 +75,16 @@ pub(in super::super) async fn post_state_file(
         .join("/");
     if !crate::swarm_state_sync::is_durable_state_file_path(&body.namespace, &rel_path) {
         return bad_request("state file path is not durable state");
+    }
+    if cyber_mode {
+        let workspace = crate::util::resolve_tilde(snapshot.workspace.connection_string.expose());
+        crate::swarm_state_sync::note_cyber_state_file(&workspace);
+        if body.namespace == "workspace"
+            && (rel_path == "kb/ledger" || rel_path.starts_with("kb/ledger/"))
+            && let Err(e) = crate::swarm_state_sync::hold_cyber_ledger(&workspace).await
+        {
+            return service_unavailable(&format!("could not hold ledger replay lock: {e}"));
+        }
     }
     let abs = root.join(&rel);
 
@@ -80,8 +109,11 @@ pub(in super::super) async fn post_state_file(
         Ok(bytes) => bytes,
         Err(e) => return bad_request(&format!("body_b64 decode: {e}")),
     };
-    if bytes.len() > 5 * 1024 * 1024 {
-        return bad_request("state file exceeds 5 MiB");
+    if bytes.len() > max_decoded {
+        return bad_request(&format!(
+            "state file exceeds {} MiB",
+            max_decoded / (1024 * 1024)
+        ));
     }
     if crate::swarm_state_sync::is_zero_byte_chat_transcript(
         &body.namespace,

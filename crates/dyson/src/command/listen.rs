@@ -215,6 +215,7 @@ fn spawn_program_hot_reload_task(
         return;
     }
     let preserved_sandbox_bypass = settings.sandbox_bypass.clone();
+    let preserved_cyber = settings.cyber.enabled;
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -222,6 +223,10 @@ fn spawn_program_hot_reload_task(
                 Ok((true, Some(mut new_settings))) => {
                     // CLI-only capability, not in the JSON — preserve.
                     new_settings.sandbox_bypass = preserved_sandbox_bypass.clone();
+                    if preserved_cyber {
+                        new_settings.cyber.enabled = true;
+                        dyson::config::loader::enforce_cyber_settings(&mut new_settings);
+                    }
                     registry.reload(&new_settings, None);
                     dyson::controller::publish_settings(std::sync::Arc::new(new_settings));
                     tracing::info!("dyson.json hot-reloaded — subscribed controllers notified");

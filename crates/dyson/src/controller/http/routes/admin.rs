@@ -24,7 +24,8 @@ use serde_json::Value;
 use crate::config::Settings;
 
 use super::super::responses::{
-    Resp, bad_request, json_ok, json_status, open_workspace, read_json_capped, unauthorized,
+    Resp, bad_request, json_ok, json_status, open_workspace, read_json_capped, service_unavailable,
+    unauthorized,
 };
 use super::super::state::HttpState;
 
@@ -175,6 +176,16 @@ pub(super) struct ConfigureBody {
     /// Patches/creates the Telegram controller in webhook mode.
     #[serde(default)]
     telegram_proxy: Option<TelegramProxyConfigure>,
+    /// Cyber mode assertion from Swarm (`Some(true)` on cyber instances,
+    /// `Some(false)` on ordinary instances). Refused if it disagrees with
+    /// the boot environment (`SWARM_CYBER=1`).
+    #[serde(default)]
+    cyber: Option<bool>,
+    /// State-restore phase (`"pending"`, `"complete"`, `"not_applicable"`)
+    /// used in cyber mode to coordinate the ledger replay lock and reopen
+    /// the ledger gate once restore finishes.
+    #[serde(default)]
+    state_restore: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -270,6 +281,35 @@ pub(super) async fn post(req: Request<hyper::body::Incoming>, state: &HttpState)
         Ok(b) => b,
         Err(e) => return bad_request(&e),
     };
+    if let Some(requested_cyber) = body.cyber
+        && requested_cyber != state.boot_cyber
+    {
+        return bad_request(if state.boot_cyber {
+            "cyber mode mismatch: instance booted with SWARM_CYBER=1 but configure sent cyber=false"
+        } else {
+            "cyber mode mismatch: instance did not boot with SWARM_CYBER=1 but configure sent cyber=true"
+        });
+    }
+    if state.boot_cyber
+        && let Some(provider) = body.active_provider.as_deref().map(str::trim)
+        && !provider.is_empty()
+        && provider != "openrouter"
+    {
+        return super::super::responses::json_error(
+            hyper::StatusCode::FORBIDDEN,
+            "switching to a non-Swarm provider is disabled in cyber mode",
+        );
+    }
+    if state.boot_cyber
+        && let Some(provider) = body.provider_name.as_deref().map(str::trim)
+        && !provider.is_empty()
+        && provider != "openrouter"
+    {
+        return super::super::responses::json_error(
+            hyper::StatusCode::FORBIDDEN,
+            "configuring a non-Swarm provider is disabled in cyber mode",
+        );
+    }
     if body
         .task
         .as_deref()
@@ -338,10 +378,12 @@ pub(super) async fn post(req: Request<hyper::body::Incoming>, state: &HttpState)
     //    the hood) but the image factory dispatches on real
     //    LlmProvider variants, so the two need separate provider
     //    entries.
-    let want_image_block =
-        has_text(body.image_provider_name.as_deref()) && body.image_provider_block.is_some();
-    let want_image_provider = has_text(body.image_generation_provider.as_deref());
-    let want_image_model = has_text(body.image_generation_model.as_deref());
+    let want_image_block = !state.boot_cyber
+        && has_text(body.image_provider_name.as_deref())
+        && body.image_provider_block.is_some();
+    let want_image_provider =
+        !state.boot_cyber && has_text(body.image_generation_provider.as_deref());
+    let want_image_model = !state.boot_cyber && has_text(body.image_generation_model.as_deref());
     let image_requested = want_image_block || want_image_provider || want_image_model;
     let image_applied = image_requested && has_config;
     // 4. Skills: an explicit `tools` list rewrites
@@ -353,11 +395,36 @@ pub(super) async fn post(req: Request<hyper::body::Incoming>, state: &HttpState)
     let skills_applied = skills_requested && has_config;
 
     // 5. MCP servers: replace the top-level `mcp_servers` block.  None
-    //    leaves it alone; an empty map clears it.  Distinct from the
-    //    skills block because MCP servers are a sibling key in the
-    //    loader's `JsonRoot`, not nested under `skills`.
-    let mcp_applied = body.mcp_servers.is_some() && has_config;
-    let telegram_applied = body.telegram_proxy.is_some() && has_config;
+    //    leaves it alone; an empty map clears it.  In cyber mode, drop any
+    //    local stdio MCP entries so a config push can never register a local
+    //    command-executing MCP server.
+    let filtered_mcp_servers: Option<serde_json::Map<String, Value>> =
+        body.mcp_servers.as_ref().map(|servers| {
+            if state.boot_cyber {
+                servers
+                    .iter()
+                    .filter(|(_, spec)| {
+                        spec.as_object().is_some_and(|obj| {
+                            obj.get("command").is_none()
+                                && obj
+                                    .get("url")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|u| {
+                                        u.starts_with("http://") || u.starts_with("https://")
+                                    })
+                        })
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            } else {
+                servers.clone()
+            }
+        });
+    let mcp_applied = filtered_mcp_servers.is_some() && has_config;
+    let telegram_proxy = (!state.boot_cyber)
+        .then_some(body.telegram_proxy.as_ref())
+        .flatten();
+    let telegram_applied = telegram_proxy.is_some() && has_config;
 
     let config_patch = if let Some(path) = config_path {
         match patch_config_once(
@@ -392,8 +459,8 @@ pub(super) async fn post(req: Request<hyper::body::Incoming>, state: &HttpState)
                     .filter(|_| want_image_model),
                 tools: body.tools.as_deref(),
                 reset_skills: body.reset_skills,
-                mcp_servers: body.mcp_servers.as_ref(),
-                telegram_proxy: body.telegram_proxy.as_ref(),
+                mcp_servers: filtered_mcp_servers.as_ref(),
+                telegram_proxy,
             },
         )
         .await
@@ -548,6 +615,66 @@ pub(super) async fn post(req: Request<hyper::body::Incoming>, state: &HttpState)
         }
         _ => false,
     };
+    if state.boot_cyber {
+        let workspace = crate::util::resolve_tilde(snapshot.workspace.connection_string.expose());
+        crate::swarm_state_sync::note_cyber_configure(
+            &workspace,
+            body.state_restore.as_deref(),
+            body.instance_id.as_deref(),
+        );
+        if let Some(cyber) = &state.cyber {
+            if body.proxy_base.is_some() || body.proxy_token.is_some() || body.instance_id.is_some()
+            {
+                let effective_token = body
+                    .proxy_token
+                    .as_ref()
+                    .map(|t| t.as_str().to_owned())
+                    .or_else(|| {
+                        let snap = state.settings_snapshot();
+                        snap.providers
+                            .get("openrouter")
+                            .map(|p| p.api_key.expose().to_owned())
+                            .filter(|k| k != crate::controller::WARMUP_PLACEHOLDER)
+                    });
+                if let Err(error) = cyber.update_launcher_env(
+                    body.proxy_base.as_deref(),
+                    effective_token.as_deref(),
+                    body.instance_id.as_deref(),
+                ) {
+                    tracing::warn!(%error, "cyber: failed to update launcher.env on configure");
+                }
+            }
+            if let Some(servers) = filtered_mcp_servers.as_ref() {
+                if let Err(error) = cyber.update_mcp_servers(servers) {
+                    tracing::warn!(%error, "cyber: failed to update mcp-servers.json on configure");
+                }
+            } else if body.proxy_base.is_some() {
+                // Upstream changed: re-project any already-configured HTTP MCP servers.
+                let mut existing = serde_json::Map::new();
+                for skill in &state.settings_snapshot().skills {
+                    if let crate::config::SkillConfig::Mcp(mcp) = skill
+                        && let crate::config::McpTransportConfig::Http { url, headers, .. } =
+                            &mcp.transport
+                    {
+                        let hdrs: serde_json::Map<String, Value> = headers
+                            .iter()
+                            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                            .collect();
+                        existing.insert(
+                            mcp.name.clone(),
+                            serde_json::json!({ "url": url, "headers": hdrs }),
+                        );
+                    }
+                }
+                if !existing.is_empty()
+                    && let Err(error) = cyber.update_mcp_servers(&existing)
+                {
+                    tracing::warn!(%error, "cyber: failed to refresh mcp-servers.json on proxy_base change");
+                }
+            }
+            cyber.ledger.sync_mirror_now().await;
+        }
+    }
     json_ok(&serde_json::json!({
         "ok": true,
         "http_auth_applied": body.http_bearer.is_some(),
@@ -581,6 +708,12 @@ fn preserve_runtime_only_settings(new_settings: &mut Settings, snapshot: &Settin
     // swarm instances will try to build an OS sandbox and exit because
     // bwrap is not installed in the image.
     new_settings.sandbox_bypass = snapshot.sandbox_bypass.clone();
+    // Cyber mode is boot-immutable: a reload can never disable cyber mode or
+    // re-enable forbidden providers/controllers/local skills.
+    if snapshot.cyber.enabled {
+        new_settings.cyber.enabled = true;
+        crate::config::loader::enforce_cyber_settings(new_settings);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -764,4 +897,4 @@ mod skills;
 pub(super) use skills::{delete_skill, get_skills, post_skill_install};
 
 mod lifecycle;
-pub(super) use lifecycle::{get_idle, post_quiesce, post_unquiesce};
+pub(super) use lifecycle::{get_idle, post_quiesce, post_state_flush, post_unquiesce};

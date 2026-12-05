@@ -12,12 +12,13 @@
 // public surface.
 // ===========================================================================
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use hyper::{Method, Request};
 
 use super::responses::{
-    Resp, apply_security_headers, client_accepts_gzip, get_auth_config, maybe_gzip,
+    Resp, apply_security_headers_for_request, client_accepts_gzip, get_auth_config, maybe_gzip,
     method_not_allowed, misdirected_request, not_found, read_json_capped, safe_store_id,
     service_unavailable, unauthorized, url_decode_strict,
 };
@@ -30,6 +31,7 @@ mod artefacts;
 mod audit;
 mod commands;
 pub(super) mod conversations;
+mod cyber;
 mod elicitation;
 mod feedback;
 mod files;
@@ -47,19 +49,21 @@ mod turns;
 
 use crate::controller::WARMUP_PLACEHOLDER;
 
+#[allow(dead_code)]
 pub(super) async fn dispatch(req: Request<hyper::body::Incoming>, state: Arc<HttpState>) -> Resp {
-    // Gzip the response if the client asked for it and the content-type
-    // matches `compressible_content_type`.  Extracted into a wrapper so
-    // the (large) routing match below stays focused on what it's for.
-    // SSE responses skip compression because their Content-Type isn't in
-    // the compressible set — buffering their body would be a disaster.
+    dispatch_with_peer(req, state, None).await
+}
+
+pub(super) async fn dispatch_with_peer(
+    req: Request<hyper::body::Incoming>,
+    state: Arc<HttpState>,
+    peer: Option<SocketAddr>,
+) -> Resp {
     let accepts_gzip = client_accepts_gzip(req.headers());
-    let mut resp = maybe_gzip(dispatch_inner(req, state).await, accepts_gzip).await;
-    // Stamp baseline security headers last so they cover every code
-    // path (errors, static assets, SSE) without each branch repeating
-    // the four lines.  Per-route customisation is preserved — the
-    // helper only inserts when the header is missing.
-    apply_security_headers(&mut resp);
+    let req_headers = req.headers().clone();
+    let cyber_enabled = state.cyber_enabled();
+    let mut resp = maybe_gzip(dispatch_inner(req, state, peer).await, accepts_gzip).await;
+    apply_security_headers_for_request(&mut resp, &req_headers, cyber_enabled);
     resp
 }
 
@@ -141,7 +145,7 @@ async fn authorize_route(
         (
             &Method::POST,
             ["api", "admin", "configure" | "quiesce" | "unquiesce"]
-        ) | (&Method::POST, ["api", "admin", "state", "file"])
+        ) | (&Method::POST, ["api", "admin", "state", "file" | "flush"])
             | (&Method::POST, ["api", "admin", "skills", "install"])
             | (&Method::DELETE, ["api", "admin", "skills", _])
             | (&Method::GET, ["api", "admin", "skills" | "idle"])
@@ -177,7 +181,11 @@ async fn authorize_route(
     None
 }
 
-async fn dispatch_inner(req: Request<hyper::body::Incoming>, state: Arc<HttpState>) -> Resp {
+async fn dispatch_inner(
+    req: Request<hyper::body::Incoming>,
+    state: Arc<HttpState>,
+    peer: Option<SocketAddr>,
+) -> Resp {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
@@ -237,6 +245,9 @@ async fn dispatch_inner(req: Request<hyper::body::Incoming>, state: Arc<HttpStat
         (&method, segs.as_slice()),
         (&Method::POST, ["webhook", "telegram"])
     ) {
+        if state.cyber_enabled() {
+            return not_found();
+        }
         if state
             .auth_snapshot()
             .validate_request(req.headers())
@@ -260,7 +271,7 @@ async fn dispatch_inner(req: Request<hyper::body::Incoming>, state: Arc<HttpStat
         return response;
     }
 
-    dispatch_route(req, state, &method, &path, &segs, is_api_path).await
+    dispatch_route(req, state, &method, &path, &segs, is_api_path, peer).await
 }
 
 async fn dispatch_route(
@@ -270,11 +281,29 @@ async fn dispatch_route(
     path: &str,
     segs: &[&str],
     is_api_path: bool,
+    peer: Option<SocketAddr>,
 ) -> Resp {
     match (method, segs) {
+        // ─── cyber browser & Swarm-internal routes (SWARM_CYBER=1 only) ─
+        (_, ["api", "cyber", rest @ ..]) => {
+            if state.cyber.is_some() {
+                cyber::dispatch_api(req, state, method, rest, peer).await
+            } else {
+                not_found()
+            }
+        }
+        (_, ["internal", "ledger", rest @ ..]) => {
+            if state.cyber.is_some() {
+                cyber::dispatch_internal(req, state, method, rest, peer).await
+            } else {
+                not_found()
+            }
+        }
+        (_, ["internal", ..]) => not_found(),
+
         // ─── conversations ─────────────────────────────────────────────
         (_, ["api", "conversations", rest @ ..]) => {
-            dispatch_conversations(req, state, method, rest).await
+            dispatch_conversations(req, state, method, rest, peer).await
         }
 
         // ─── providers / model / mind / activity ───────────────────────
@@ -282,7 +311,7 @@ async fn dispatch_route(
         // answers them.  Both inherit the central /api/* auth + CSRF gate.
         (&Method::GET, ["api", "mcp", "elicitations"]) => elicitation::list(&state).await,
         (&Method::POST, ["api", "mcp", "elicitations", id]) => {
-            elicitation::respond(req, state, id).await
+            elicitation::respond(req, state, id, peer).await
         }
         // Live probe of every configured MCP server — surfaces the
         // server-advertised title + instructions so the SPA can
@@ -329,6 +358,7 @@ async fn dispatch_conversations(
     state: Arc<HttpState>,
     method: &Method,
     rest: &[&str],
+    peer: Option<SocketAddr>,
 ) -> Resp {
     // Every per-conversation route takes the chat id as its first
     // segment, and the stores join it onto a directory.  Refuse anything
@@ -344,10 +374,10 @@ async fn dispatch_conversations(
         (&Method::POST, []) => conversations::create(req, &state).await,
         (&Method::GET, [id]) => conversations::get(&state, id).await,
         (&Method::DELETE, [id]) => conversations::delete(&state, id).await,
-        (&Method::POST, [id, "turn"]) => turns::post(req, state, id).await,
+        (&Method::POST, [id, "turn"]) => turns::post(req, state, id, peer).await,
         (&Method::GET, [id, "run"]) => runs::get(&state, id).await,
         (&Method::POST, [id, "pause"]) => runs::pause(req, &state, id).await,
-        (&Method::POST, [id, "resume"]) => runs::resume(req, state, id).await,
+        (&Method::POST, [id, "resume"]) => runs::resume(req, state, id, peer).await,
         (&Method::POST, [id, "cancel"]) => conversations::cancel(&state, id).await,
         (&Method::GET, [id, "recovery"]) => recovery::get(&state, id).await,
         (&Method::POST, [id, "recovery"]) => recovery::post(req, &state, id).await,
@@ -406,6 +436,7 @@ async fn dispatch_admin(
     match (method, rest) {
         (&Method::POST, ["configure"]) => admin::post(req, state).await,
         (&Method::POST, ["state", "file"]) => admin::post_state_file(req, state).await,
+        (&Method::POST, ["state", "flush"]) => admin::post_state_flush(req, state).await,
         (&Method::POST, ["skills", "install"]) => admin::post_skill_install(req, state).await,
         (&Method::DELETE, ["skills", skill]) => match url_decode_strict(skill) {
             Some(skill) => admin::delete_skill(req, state, &skill).await,

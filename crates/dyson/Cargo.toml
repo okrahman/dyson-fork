@@ -14,17 +14,15 @@ opentelemetry-proto = { version = "0.32", default-features = false, features = [
 
 dyson-core = { path = "../dyson-core" }
 dyson-ast = { path = "../dyson-ast" }
+dyson-cyber = { path = "../dyson-cyber" }
+dyson-cyber-ledger = { path = "../dyson-cyber-ledger" }
 dyson-dependency-analysis = { path = "../dyson-dependency-analysis" }
 dyson-harness = { path = "../dyson-harness" }
 dyson-persistence = { path = "../dyson-persistence" }
-# Single source of truth for the wire contracts and token/OAuth machinery
-# that dyson and dyson-swarm both speak. `oauth-client` pulls the shared OAuth
-# transport (dyson runs the agent-side MCP OAuth flow). Pinned to a release tag
-# so the contract can't silently re-resolve. NOTE: the transport exposes
-# `&reqwest::Client`, so dyson + swarm + dyson-common must share one reqwest
-# major — all three ride reqwest 0.13 (see the reqwest dep below).
 dyson-common = { workspace = true, features = ["oidc", "oauth-client"] }
 dyson-telegram.workspace = true
+dyson-native-history.workspace = true
+dyson-identity-forwarder.workspace = true
 
 # Shared across workspace crates — inherit from [workspace.dependencies]
 # so version bumps live in one place and cargo always dedupes.
@@ -54,6 +52,9 @@ rustls-acme = { version = "0.12", features = ["tokio", "aws-lc-rs", "tls12"], de
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
+hyper-tungstenite = { workspace = true }
+hex = { workspace = true }
+url = { workspace = true }
 
 # CLI + logging
 clap = { version = "4", features = ["derive"] }
@@ -66,7 +67,7 @@ async-trait = "0.1"
 async-stream = "0.3"
 tokio-stream = { version = "0.1", features = ["io-util"] }
 tokio-util = "0.7"
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"] }
 # Gzip the static frontend bundle + API JSON responses when the client's
 # Accept-Encoding asks for it.  Pure-Rust miniz_oxide backend — no C dep,
 # ~60 KiB of source, fast enough that we encode per-request without a
@@ -74,7 +75,7 @@ futures-util = { version = "0.3", default-features = false, features = ["alloc"]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 # Content + storage
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 regex = "1"
 cedar-policy = { version = "4.14", optional = true }
 glob = "0.3"
@@ -119,6 +120,7 @@ argon2 = "0.5"
 # fixed `rsa` version.
 jsonwebtoken = { version = "10.4", default-features = false, features = ["use_pem", "rust_crypto"] }
 libc = "0.2"
+chrono = { workspace = true }
 undoc = "0.5"
 unpdf = { version = "0.7", default-features = false, features = ["fast-parse"] }
 tempfile = "3"
@@ -134,6 +136,7 @@ wiremock = "0.6"
 # tests assert on virtual time instead of sleeping for real seconds.
 # Dev-only — does not bloat the release binary.
 tokio = { version = "1", features = ["test-util"] }
+tokio-tungstenite = "0.30"
 
 [features]
 default = ["cedar"]

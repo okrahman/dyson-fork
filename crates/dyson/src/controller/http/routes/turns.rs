@@ -10,6 +10,7 @@
 // everything the agent committed.
 // ===========================================================================
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use base64::Engine;
@@ -27,12 +28,12 @@ use dyson_core::message::{ContentBlock, Message};
 
 use super::super::output::SseOutput;
 use super::super::responses::{
-    Resp, bad_request, boxed, internal_error, json_ok, not_found, read_json_capped,
+    Resp, bad_request, boxed, internal_error, json_error, json_ok, not_found, read_json_capped,
     service_unavailable,
 };
 use super::super::state::{ChatHandle, HttpState, RuntimeModelSelection};
 use super::super::wire::{MAX_TURN_BODY, SseEvent, TurnBody};
-use super::super::{AgentMode, ClientRegistry, build_agent};
+use super::super::{AgentMode, ClientRegistry, build_agent_with_cyber};
 use super::conversations::bump_to_front;
 
 const PLACEHOLDER_TITLE: &str = "New conversation";
@@ -260,34 +261,68 @@ pub(super) async fn post(
     req: Request<hyper::body::Incoming>,
     state: Arc<HttpState>,
     id: &str,
+    peer: Option<SocketAddr>,
 ) -> Resp {
     // Reject oversized bodies before buffering — a 100MB upload would
     // pin a request worker and waste memory.
     if let Some(response) = reject_oversized_turn(&req) {
         return response;
     }
+    let headers = req.headers().clone();
     let body: TurnBody = match read_json_capped(req, MAX_TURN_BODY).await {
         Ok(b) => b,
         Err(e) => return bad_request(&e),
     };
+    if state.cyber_enabled()
+        && let Some(ref provider) = body.provider
+        && provider != "openrouter"
+    {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "switching to a non-Swarm provider is disabled in cyber mode",
+        );
+    }
+    let who = super::cyber::identify_caller(&state, peer, &headers).await;
     if body.attachments.is_empty()
         && let Some(store) = &state.history
     {
         match crate::agent::continuation::resume_command(store.as_ref(), id, &body.prompt) {
             Ok(Some((run_id, answer))) => {
-                return resume(state, id, super::runs::ResumeRequest { run_id, answer }).await;
+                if state.cyber_enabled()
+                    && let Ok(Some(record)) =
+                        crate::agent::continuation::RunCheckpoint::load(store.as_ref(), id)
+                    && matches!(
+                        &record.cursor.state,
+                        crate::agent::continuation::RunState::WaitingForInput { request }
+                            if request.cyber_approval.is_some()
+                    )
+                    && !matches!(who, dyson_cyber::operator::Who::Operator { .. })
+                {
+                    return json_error(
+                        StatusCode::FORBIDDEN,
+                        "only an authenticated operator may approve or decline a live-target scan",
+                    );
+                }
+                return resume_with_caller(
+                    state,
+                    id,
+                    super::runs::ResumeRequest { run_id, answer },
+                    who,
+                )
+                .await;
             }
             Err(error) => return bad_request(&error.sanitized_message()),
             Ok(None) => {}
         }
     }
-    dispatch(body, state, id, None).await
+    dispatch(body, state, id, None, who).await
 }
 
-pub(super) async fn resume(
+pub(super) async fn resume_with_caller(
     state: Arc<HttpState>,
     id: &str,
     resume: super::runs::ResumeRequest,
+    who: dyson_cyber::operator::Who,
 ) -> Resp {
     super::conversations::existing_requested_chat(&state, id, None).await;
     let body = TurnBody {
@@ -296,8 +331,9 @@ pub(super) async fn resume(
         provider: None,
         model: None,
         queue_mode: None,
+        investigation: None,
     };
-    dispatch(body, state, id, Some(resume)).await
+    dispatch(body, state, id, Some(resume), who).await
 }
 
 async fn dispatch(
@@ -305,7 +341,43 @@ async fn dispatch(
     state: Arc<HttpState>,
     id: &str,
     resume: Option<super::runs::ResumeRequest>,
+    who: dyson_cyber::operator::Who,
 ) -> Resp {
+    // Every resume passes through here, whichever route it came in on: an
+    // engagement-boundary approval is the operator's alone to answer.
+    if resume.is_some()
+        && state.cyber_enabled()
+        && !matches!(who, dyson_cyber::operator::Who::Operator { .. })
+        && let Some(store) = &state.history
+        && let Ok(Some(record)) =
+            crate::agent::continuation::RunCheckpoint::load(store.as_ref(), id)
+        && matches!(
+            &record.cursor.state,
+            crate::agent::continuation::RunState::WaitingForInput { request }
+                if request.cyber_approval.is_some()
+        )
+    {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "only an authenticated operator may approve or decline a live-target scan",
+        );
+    }
+    if let Some(ref cyber) = state.cyber
+        && let Some(ref inv) = body.investigation
+        && !inv.trim().is_empty()
+    {
+        let dyson_cyber::operator::Who::Operator { ref user_id } = who else {
+            return not_found();
+        };
+        if let Err(refusal) = cyber.ledger.check_filing(user_id, inv.trim(), &[]).await {
+            let status =
+                StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            return json_error(status, &refusal.message);
+        }
+        cyber
+            .bind_chat(id, user_id, inv.trim(), state.history.as_deref())
+            .await;
+    }
     let requested_model =
         match turn_model_selection(body.provider.as_deref(), body.model.as_deref()) {
             Ok(selection) => selection,
@@ -506,6 +578,14 @@ async fn dispatch(
         );
     }
 
+    let cyber_user_id = who.user_id().map(str::to_owned);
+    let cyber_investigation = state.cyber.as_ref().and_then(|cyber| {
+        let user = cyber_user_id.as_deref()?;
+        let binding = cyber.chat_binding(id, history.as_deref())?;
+        (binding.user_id == user).then_some(binding.investigation)
+    });
+    let cyber_runtime = state.cyber.clone();
+
     tokio::spawn(async move {
         tracing::info!(chat_id = %chat_id, "TURN_WORKER: spawned");
         let mut output = SseOutput {
@@ -532,13 +612,14 @@ async fn dispatch(
         let mut loaded_checkpoint_tail = false;
         if guard.is_none() {
             tracing::info!(chat_id = %chat_id, "TURN_WORKER: agent is None — calling build_agent");
-            match build_agent(
+            match build_agent_with_cyber(
                 &settings,
                 None,
                 AgentMode::Private,
                 client.clone(),
                 &registry,
                 None,
+                cyber_runtime.clone(),
             )
             .await
             {
@@ -621,13 +702,14 @@ async fn dispatch(
                     .as_ref()
                     .map(|a| a.messages().to_vec())
                     .unwrap_or_default();
-                match build_agent(
+                match build_agent_with_cyber(
                     &settings,
                     None,
                     AgentMode::Private,
                     client.clone(),
                     &registry,
                     None,
+                    cyber_runtime.clone(),
                 )
                 .await
                 {
@@ -695,6 +777,7 @@ async fn dispatch(
         if let Some(store) = &history {
             agent.set_chat_history(Arc::clone(store), chat_id.clone());
         }
+        agent.set_cyber_turn_context(cyber_user_id.clone(), cyber_investigation.clone());
         let persister = history
             .as_ref()
             .map(|h| dyson_persistence::CoalescingPersister::new(Arc::clone(h), chat_id.clone()));
