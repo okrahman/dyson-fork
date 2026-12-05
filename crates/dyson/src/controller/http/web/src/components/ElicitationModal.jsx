@@ -19,9 +19,12 @@
  * the spec admits, and refuse to submit when required fields are missing.
  */
 
-import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo, Suspense, lazy } from 'react';
 import { useApi } from '../hooks/useApi.js';
 import { Modal } from 'dyson-common-ui';
+
+const CyberApprovalForm = lazy(() =>
+  import('../cyber/CyberApprovalForm.jsx').then(m => ({ default: m.CyberApprovalForm })));
 
 /** Idle poll interval — fast enough that a server-side elicit lands
  *  promptly, slow enough not to spam the controller. */
@@ -202,6 +205,7 @@ export function ElicitationModal() {
   const [values, setValues] = useState({});
   const [touched, setTouched] = useState({}); // per-field user interaction
   const [busy, setBusy] = useState(false);
+  const [cyberError, setCyberError] = useState('');
   const formRef = useRef(null);
 
   // Mirror of `prompt` for the poller: comparing against a ref lets the
@@ -223,10 +227,12 @@ export function ElicitationModal() {
         promptRef.current = next;
         setValues(initialValues(next.requestedSchema));
         setTouched({});
+        setCyberError('');
         setPrompt(next);
       } else if (!next && cur) {
         // Resolved or timed out on the backend: dismiss the modal.
         promptRef.current = null;
+        setCyberError('');
         setPrompt(null);
       }
       // Same prompt still pending: keep the existing reference so the
@@ -313,12 +319,32 @@ export function ElicitationModal() {
     }
   }, [api, prompt, props, values, hasErrors, poll]);
 
+  const submitCyberApproval = useCallback(async (action, content) => {
+    if (!prompt) return;
+    setBusy(true);
+    setCyberError('');
+    try {
+      const result = action === 'accept' ? { action, content } : { action };
+      await api.respondElicitation(prompt.id, result);
+      promptRef.current = null;
+      setPrompt(null);
+      setValues({});
+      setTouched({});
+      setCyberError('');
+    } catch (err) {
+      setCyberError((err && err.message) || 'Could not submit response.');
+      poll();
+    } finally {
+      setBusy(false);
+    }
+  }, [api, prompt, poll]);
+
   // Cmd/Ctrl-Enter accepts; the shared <Modal> handles Esc-to-cancel.
   // Enter alone is intentionally *not* a submit shortcut: it would fire
   // while the user is mid-typing a number/string and skip validation
   // surprises.
   useEffect(() => {
-    if (!prompt) return undefined;
+    if (!prompt || prompt.cyber_approval) return undefined;
     const onKey = (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
         e.preventDefault();
@@ -331,15 +357,20 @@ export function ElicitationModal() {
 
   if (!prompt) return null;
 
+  const isCyberApproval = Boolean(prompt.cyber_approval);
   const fields = Object.entries(props);
-  const source = prompt.conversation_id ? 'Dyson · Waiting for your answer' : (prompt.server ? `MCP · ${prompt.server}` : 'MCP request');
+  const source = isCyberApproval
+    ? 'Dyson · Live-target authorization'
+    : prompt.conversation_id
+      ? 'Dyson · Waiting for your answer'
+      : (prompt.server ? `MCP · ${prompt.server}` : 'MCP request');
 
   return (
     <Modal
       scrimClassName="elicit-overlay"
-      className="elicit-modal"
-      label={prompt.conversation_id ? 'Agent question' : 'MCP request'}
-      onClose={() => submit('cancel')}
+      className={isCyberApproval ? 'elicit-modal cyber-scope cyber-approval-modal' : 'elicit-modal'}
+      label={isCyberApproval ? 'Authorize live-target scan' : (prompt.conversation_id ? 'Agent question' : 'MCP request')}
+      onClose={() => (isCyberApproval ? submitCyberApproval('cancel') : submit('cancel'))}
       closeOnScrimClick={false}
     >
         <div className="elicit-header">
@@ -350,6 +381,18 @@ export function ElicitationModal() {
             </span>
           ) : null}
         </div>
+        {isCyberApproval ? (
+          <Suspense fallback={<div className="elicit-desc">Loading authorization form…</div>}>
+            <CyberApprovalForm
+              prompt={prompt}
+              busy={busy}
+              error={cyberError}
+              onApprove={(boundary) => submitCyberApproval('accept', boundary)}
+              onDecline={() => submitCyberApproval('decline')}
+            />
+          </Suspense>
+        ) : (
+        <>
         <div className="elicit-message">
           {prompt.message || 'The MCP server is requesting input.'}
         </div>
@@ -403,6 +446,8 @@ export function ElicitationModal() {
           </button>
         </div>
         <div className="elicit-hint">Esc to cancel · ⌘/Ctrl + Enter to submit</div>
+        </>
+        )}
     </Modal>
   );
 }

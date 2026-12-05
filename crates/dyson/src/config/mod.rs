@@ -106,6 +106,11 @@ pub struct Settings {
     /// When `None`, the tool is simply absent.
     pub web_search: Option<WebSearchConfig>,
 
+    /// Cyber mode (`SWARM_CYBER=1` / `"cyber": { "enabled": true }` in
+    /// `dyson.json`). Default disabled — ordinary Dyson keeps its full toolset
+    /// and exposes zero cyber routes.
+    pub cyber: CyberConfig,
+
     /// `Some` iff `--dangerous-no-sandbox` was passed on the CLI.
     ///
     /// This is the ONLY way to disable all sandboxes.  It cannot be
@@ -115,6 +120,94 @@ pub struct Settings {
     /// `bool`) means downstream code can't lose track of *why* the
     /// bypass is active.
     pub sandbox_bypass: Option<crate::sandbox::SandboxBypassGuard>,
+}
+
+/// Configuration for Dyson Cyber mode (`SWARM_CYBER=1`).
+///
+/// All paths default to the Cyber microVM layout (`/workspace/kb/testing`,
+/// `/workspace/kb/ledger`, `/workspace/.glitch-ledger`, `/run/glitch/*`) and
+/// may be overridden in config for hermetic tests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CyberConfig {
+    pub enabled: bool,
+    pub runs_dir: Option<String>,
+    pub ledger_dir: Option<String>,
+    pub ledger_state_dir: Option<String>,
+    pub ledger_socket: Option<String>,
+    pub ledger_cap_dir: Option<String>,
+    pub launcher_env_path: Option<String>,
+    pub mcp_config_path: Option<String>,
+    pub identity_forward_bind: Option<String>,
+    pub launchers_dir: Option<String>,
+    pub peer_routes_path: Option<String>,
+    pub instance_id: Option<String>,
+}
+
+impl CyberConfig {
+    pub fn runs_dir(&self, workspace: &std::path::Path) -> std::path::PathBuf {
+        self.runs_dir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| workspace.join("kb/testing"))
+    }
+
+    pub fn ledger_dir(&self, workspace: &std::path::Path) -> std::path::PathBuf {
+        self.ledger_dir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| workspace.join("kb/ledger"))
+    }
+
+    pub fn ledger_state_dir(&self, workspace: &std::path::Path) -> std::path::PathBuf {
+        self.ledger_state_dir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| workspace.join(".glitch-ledger"))
+    }
+
+    pub fn ledger_socket(&self) -> Option<std::path::PathBuf> {
+        match self.ledger_socket.as_deref() {
+            Some("") => None,
+            Some(path) => Some(std::path::PathBuf::from(path)),
+            None => Some(std::path::PathBuf::from("/run/glitch/ledger.sock")),
+        }
+    }
+
+    pub fn ledger_cap_dir(&self) -> std::path::PathBuf {
+        self.ledger_cap_dir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/run/glitch/cap"))
+    }
+
+    pub fn launcher_env_path(&self) -> std::path::PathBuf {
+        self.launcher_env_path
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(dyson_cyber::launcher_env::DEFAULT_LAUNCHER_ENV))
+    }
+
+    pub fn mcp_config_path(&self) -> std::path::PathBuf {
+        self.mcp_config_path
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(dyson_cyber::launcher_env::DEFAULT_MCP_CONFIG))
+    }
+
+    pub fn identity_forward_bind(&self) -> Option<String> {
+        match self.identity_forward_bind.as_deref() {
+            Some("") => None,
+            Some(addr) => Some(addr.to_owned()),
+            None => Some(dyson_cyber::launcher_env::DEFAULT_FORWARDER_BIND.to_owned()),
+        }
+    }
+
+    pub fn peer_routes_path(&self) -> std::path::PathBuf {
+        self.peer_routes_path
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(dyson_cyber::peers::ROUTES))
+    }
 }
 
 /// Resolved named provider selection.
@@ -1069,6 +1162,7 @@ impl Default for Settings {
             chat_history: ChatHistoryConfig::default(),
             voice: VoiceConfig::default(),
             web_search: None,
+            cyber: CyberConfig::default(),
             sandbox_bypass: None,
         }
     }

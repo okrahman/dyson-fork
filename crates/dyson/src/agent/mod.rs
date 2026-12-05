@@ -237,6 +237,14 @@ pub struct Agent {
     run_warnings: std::sync::Mutex<Vec<String>>,
     repeated_failures: std::collections::HashMap<String, usize>,
     repeated_observations: std::collections::HashMap<String, (String, usize)>,
+    /// True when running in `SWARM_CYBER=1` mode (enforced at both registration
+    /// and dispatch regardless of sandbox or config changes).
+    cyber_mode: bool,
+    /// Explicitly registered remote HTTP MCP tool names allowed at dispatch in
+    /// cyber mode.
+    cyber_remote_mcp_tools: std::collections::HashSet<String>,
+    /// Shared cyber runtime attached to parent cyber agents.
+    cyber_runtime: Option<Arc<crate::cyber::CyberRuntime>>,
 }
 
 /// Callback fired whenever the agent's message history changes.
@@ -269,6 +277,7 @@ pub struct AgentBuilder {
     nudge_interval: usize,
     transcriber: Option<std::sync::Arc<dyn crate::media::audio::Transcriber>>,
     advisor: Option<Box<dyn crate::advisor::Advisor>>,
+    cyber_runtime: Option<Arc<crate::cyber::CyberRuntime>>,
 }
 
 impl AgentBuilder {
@@ -308,9 +317,16 @@ impl AgentBuilder {
         self
     }
 
+    /// Attach the shared Dyson Cyber runtime, activating cyber-mode tool
+    /// isolation on this agent.
+    pub fn cyber(mut self, runtime: Arc<crate::cyber::CyberRuntime>) -> Self {
+        self.cyber_runtime = Some(runtime);
+        self
+    }
+
     /// Build the agent. Consumes the builder.
     pub fn build(self) -> Result<Agent> {
-        Agent::new(
+        Agent::new_with_cyber(
             self.client,
             self.sandbox,
             self.skills,
@@ -319,6 +335,7 @@ impl AgentBuilder {
             self.nudge_interval,
             self.transcriber,
             self.advisor,
+            self.cyber_runtime,
         )
     }
 }
@@ -358,6 +375,7 @@ impl Agent {
             nudge_interval: 0,
             transcriber: None,
             advisor: None,
+            cyber_runtime: None,
         }
     }
 
@@ -389,13 +407,52 @@ impl Agent {
         transcriber: Option<std::sync::Arc<dyn crate::media::audio::Transcriber>>,
         advisor: Option<Box<dyn crate::advisor::Advisor>>,
     ) -> Result<Self> {
+        Self::new_with_cyber(
+            client,
+            sandbox,
+            skills,
+            settings,
+            workspace,
+            nudge_interval,
+            transcriber,
+            advisor,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_cyber(
+        client: rate_limiter::RateLimitedHandle<Box<dyn LlmClient>>,
+        sandbox: Arc<dyn Sandbox>,
+        skills: Vec<Box<dyn Skill>>,
+        settings: &AgentSettings,
+        workspace: Option<crate::workspace::WorkspaceHandle>,
+        nudge_interval: usize,
+        transcriber: Option<std::sync::Arc<dyn crate::media::audio::Transcriber>>,
+        advisor: Option<Box<dyn crate::advisor::Advisor>>,
+        cyber_runtime: Option<Arc<crate::cyber::CyberRuntime>>,
+    ) -> Result<Self> {
+        let cyber_mode = sandbox.cyber_workspace().is_some() || cyber_runtime.is_some();
+        let cyber_remote_mcp_tools = sandbox
+            .cyber_remote_mcp_tools()
+            .cloned()
+            .unwrap_or_default();
+
         let mut tool_registry = ToolRegistry::from_skills(&skills);
-        tool_registry.register_extra_tool(Arc::new(task::TaskTool));
-        tool_registry.register_extra_tool(Arc::new(crate::tool::human_input::HumanInputTool));
+        if cyber_mode {
+            // Registration-time enforcement: drop any tool not on the cyber
+            // allowlist and never register TaskTool, HumanInputTool, or advisor.
+            tool_registry.retain_allowed(|name| {
+                crate::cyber::is_cyber_tool_allowed(name, &cyber_remote_mcp_tools)
+            });
+        } else {
+            tool_registry.register_extra_tool(Arc::new(task::TaskTool));
+            tool_registry.register_extra_tool(Arc::new(crate::tool::human_input::HumanInputTool));
+        }
 
         // Bind the advisor to the parent's resources, then register its tools
-        // and collect API injections.
-        let mut advisor = advisor;
+        // and collect API injections (disabled in cyber mode).
+        let mut advisor = if cyber_mode { None } else { advisor };
         let api_tool_injections = if let Some(ref mut advisor) = advisor {
             // Collect the parent's tools for the advisor to inherit.
             let inherited_tools: Vec<Arc<dyn Tool>> =
@@ -425,19 +482,41 @@ impl Agent {
             None
         };
 
-        let system_prompt = format!(
-            "{}\n\n{}",
-            Self::compose_system_prompt(settings, &skills),
-            task::PROMPT
-        );
-        let tool_context = Self::build_tool_context(&sandbox, workspace);
+        let system_prompt = if cyber_mode {
+            Self::compose_system_prompt(settings, &skills)
+        } else {
+            format!(
+                "{}\n\n{}",
+                Self::compose_system_prompt(settings, &skills),
+                task::PROMPT
+            )
+        };
+        let mut tool_context = Self::build_tool_context(&sandbox, workspace);
+        if let Some(ref rt) = cyber_runtime {
+            if tool_context.cyber_workspace.is_none() {
+                tool_context.cyber_workspace = Some(rt.workspace.clone());
+            }
+            tool_context.working_dir = rt.workspace.clone();
+            tool_context.cyber = Some(crate::tool::CyberToolContext {
+                runtime: Arc::clone(rt),
+                user_id: None,
+                investigation: None,
+                history: None,
+            });
+        }
         tool_context
             .harness
             .budget
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .limits = settings.task_budget.clone();
-        let dream_handle = Self::build_dream_handle(&tool_context, nudge_interval);
+        // Dreams write workspace memory files and create local skills; keep
+        // them off in cyber mode.
+        let dream_handle = if cyber_mode {
+            DreamHandle::new(Vec::new())
+        } else {
+            Self::build_dream_handle(&tool_context, nudge_interval)
+        };
 
         let config = CompletionConfig {
             model: settings.model.clone(),
@@ -449,6 +528,7 @@ impl Agent {
         tracing::info!(
             skill_count = skills.len(),
             tool_count = tool_registry.definitions.len(),
+            cyber_mode,
             "agent initialized"
         );
 
@@ -471,7 +551,7 @@ impl Agent {
             dream_handle,
             history_backend: None,
             feedback_store: None,
-            transcriber,
+            transcriber: if cyber_mode { None } else { transcriber },
             advisor_prompt,
             persist_hook: None,
             continuation: None,
@@ -482,6 +562,9 @@ impl Agent {
             run_warnings: std::sync::Mutex::new(Vec::new()),
             repeated_failures: std::collections::HashMap::new(),
             repeated_observations: std::collections::HashMap::new(),
+            cyber_mode,
+            cyber_remote_mcp_tools,
+            cyber_runtime,
         })
     }
 
@@ -517,13 +600,16 @@ impl Agent {
         sandbox: &Arc<dyn Sandbox>,
         workspace: Option<crate::workspace::WorkspaceHandle>,
     ) -> ToolContext {
-        let working_dir = workspace
-            .as_ref()
-            .and_then(|ws| {
-                let guard = ws.try_read().ok()?;
-                guard.programs_dir()
-            })
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let cyber_workspace = sandbox.cyber_workspace().map(std::path::Path::to_path_buf);
+        let working_dir = cyber_workspace.clone().unwrap_or_else(|| {
+            workspace
+                .as_ref()
+                .and_then(|ws| {
+                    let guard = ws.try_read().ok()?;
+                    guard.programs_dir()
+                })
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+        });
 
         ToolContext {
             workspace,
@@ -534,6 +620,7 @@ impl Agent {
                 .sandbox_bypass()
                 .map(|_| crate::sandbox::SandboxBypassGuard::inherited_from_parent()),
             sandbox: Some(Arc::clone(sandbox)),
+            cyber_workspace,
             ..ToolContext::new(working_dir)
         }
     }
@@ -592,7 +679,35 @@ impl Agent {
     /// Called by `CoderTool` after construction to scope the child
     /// agent to a specific subdirectory.
     pub fn set_working_dir(&mut self, dir: std::path::PathBuf) {
+        if let Some(ref ws) = self.tool_context.cyber_workspace {
+            let resolved = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            if crate::cyber::validate_cyber_read_path(ws, &resolved).is_err() {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    "cyber mode: ignoring set_working_dir outside confined workspace"
+                );
+                return;
+            }
+        }
         self.tool_context.working_dir = dir;
+    }
+
+    /// Stamp per-turn verified operator identity and bound investigation onto
+    /// the cyber tool context before running or resuming a turn.
+    pub fn set_cyber_turn_context(
+        &mut self,
+        user_id: Option<String>,
+        investigation: Option<String>,
+    ) {
+        if let Some(ref mut cyber) = self.tool_context.cyber {
+            cyber.user_id = user_id;
+            cyber.investigation = investigation;
+            if cyber.history.is_none()
+                && let Some(backend) = &self.history_backend
+            {
+                cyber.history = Some(Arc::clone(&backend.store));
+            }
+        }
     }
 
     /// Replace the agent's tool-context cancellation token.
@@ -900,6 +1015,15 @@ impl Agent {
     /// Lets a controller expose a controller-local tool to its agent
     /// without dragging the schema into deploys that don't need it.
     pub fn register_tool(&mut self, tool: Arc<dyn Tool>) {
+        if self.cyber_mode
+            && !crate::cyber::is_cyber_tool_allowed(tool.name(), &self.cyber_remote_mcp_tools)
+        {
+            tracing::warn!(
+                tool = tool.name(),
+                "cyber mode: refusing extra tool registration"
+            );
+            return;
+        }
         self.tool_registry.register_extra_tool(tool);
     }
 

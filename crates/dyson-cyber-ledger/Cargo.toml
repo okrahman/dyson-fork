@@ -1,0 +1,30 @@
+[package]
+name = "dyson-cyber-ledger"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared investigation ledger for Dyson Cyber: append-only hash-chained segments, targets, findings, search, agent tools, capabilities and importers (no HTTP)"
+
+[dependencies]
+chrono.workspace = true
+dyson-common.workspace = true
+dyson-native-history.workspace = true
+hex.workspace = true
+rand.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

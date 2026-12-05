@@ -44,6 +44,7 @@
 // ===========================================================================
 
 pub mod builtin;
+pub mod cyber;
 pub mod local;
 pub mod mcp;
 pub mod subagent;
@@ -180,14 +181,71 @@ pub async fn create_skills(
     workspace_arc: Option<crate::workspace::WorkspaceHandle>,
     registry: &crate::controller::ClientRegistry,
 ) -> Vec<Box<dyn Skill>> {
+    create_skills_with_cyber(settings, workspace, sandbox, workspace_arc, registry)
+        .await
+        .0
+}
+
+/// Sanitize an external MCP tool name the same way `ToolRegistry` does so the
+/// cyber dispatch allowlist recognizes both raw (`a2a.send`) and provider-legal
+/// (`a2a_send`) forms.
+fn sanitize_tool_name(raw: &str) -> String {
+    let mut name: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    name.truncate(64);
+    name
+}
+
+/// Build skills and, when `settings.cyber.enabled` is true, enforce the cyber
+/// registration boundary and return the set of explicitly loaded remote HTTP
+/// MCP tool names for the dispatch-time allowlist.
+pub async fn create_skills_with_cyber(
+    settings: &crate::config::Settings,
+    workspace: Option<&dyn crate::workspace::Workspace>,
+    sandbox: std::sync::Arc<dyn crate::sandbox::Sandbox>,
+    workspace_arc: Option<crate::workspace::WorkspaceHandle>,
+    registry: &crate::controller::ClientRegistry,
+) -> (Vec<Box<dyn Skill>>, std::collections::HashSet<String>) {
+    let cyber_mode = settings.cyber.enabled;
     let mut skills: Vec<Box<dyn Skill>> = Vec::new();
     let mut subagent_configs: Vec<crate::config::SubagentAgentConfig> = Vec::new();
+    let mut remote_http_mcp_tools: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
 
     // -- Phase A: Load non-subagent skills --
+
+    if cyber_mode {
+        // In cyber mode the built-in tool list is strictly fixed to read-only
+        // code-intelligence tools — ignore any config-pushed tool list, web
+        // search, image generation, or voice settings.
+        let cyber_builtins: Vec<String> = crate::cyber::CYBER_BUILTIN_TOOLS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        skills.push(Box::new(builtin::BuiltinSkill::new_filtered(
+            None,
+            None,
+            None,
+            None,
+            &cyber_builtins,
+        )));
+        skills.push(Box::new(cyber::CyberSkill::new()));
+    }
 
     for config in &settings.skills {
         match config {
             crate::config::SkillConfig::Builtin(cfg) => {
+                if cyber_mode {
+                    continue;
+                }
                 let ig_provider = settings
                     .agent
                     .image_generation_provider
@@ -202,6 +260,15 @@ pub async fn create_skills(
                 )));
             }
             crate::config::SkillConfig::Mcp(cfg) => {
+                if cyber_mode
+                    && matches!(cfg.transport, crate::config::McpTransportConfig::Stdio { .. })
+                {
+                    tracing::warn!(
+                        server = cfg.name,
+                        "cyber mode: refusing local stdio MCP server at skill registration"
+                    );
+                    continue;
+                }
                 // Hand the skill the LLM context so a connected MCP server
                 // can drive sampling/createMessage through dyson's model.
                 let mut mcp_skill = mcp::McpSkill::new(*cfg.clone())
@@ -213,6 +280,21 @@ pub async fn create_skills(
                             tools = mcp_skill.tools().len(),
                             "MCP skill loaded"
                         );
+                        if cyber_mode {
+                            for tool in mcp_skill.tools() {
+                                let raw = tool.name();
+                                let sanitized = sanitize_tool_name(raw);
+                                if !crate::cyber::CYBER_FORBIDDEN_TOOLS.contains(&raw)
+                                    && !crate::cyber::CYBER_FORBIDDEN_TOOLS
+                                        .contains(&sanitized.as_str())
+                                    && !raw.starts_with("skill_")
+                                    && !sanitized.starts_with("skill_")
+                                {
+                                    remote_http_mcp_tools.insert(raw.to_owned());
+                                    remote_http_mcp_tools.insert(sanitized);
+                                }
+                            }
+                        }
                         skills.push(Box::new(mcp_skill));
                     }
                     Err(e) => {
@@ -225,6 +307,13 @@ pub async fn create_skills(
                 }
             }
             crate::config::SkillConfig::Local(cfg) => {
+                if cyber_mode {
+                    tracing::warn!(
+                        name = cfg.name.as_str(),
+                        "cyber mode: refusing local skill at registration"
+                    );
+                    continue;
+                }
                 let path = std::path::Path::new(&cfg.path);
                 match local::LocalSkill::from_dir(path) {
                     Ok(skill) => {
@@ -245,6 +334,10 @@ pub async fn create_skills(
                 }
             }
             crate::config::SkillConfig::Subagent(cfg) => {
+                if cyber_mode {
+                    tracing::warn!("cyber mode: ignoring user-configured subagents");
+                    continue;
+                }
                 // Defer subagent construction to Phase B.
                 subagent_configs.extend(cfg.agents.clone());
             }
@@ -252,16 +345,12 @@ pub async fn create_skills(
     }
 
     // Auto-discover skills from the workspace's skills/ directory.
-    //
-    // Skills are loaded in two phases:
-    //   1. Collect name + description from each skill directory
-    //   2. Build a compact <available_skills> list for the system prompt
-    //
-    // The full skill body is NOT loaded into the system prompt — it's
-    // fetched on-demand via the load_skill tool.
+    // Disabled in cyber mode (no local/script skills).
     let mut skill_list: Vec<local::SkillListEntry> = Vec::new();
 
-    if let Some(ws) = workspace {
+    if !cyber_mode
+        && let Some(ws) = workspace
+    {
         for dir in ws.skill_dirs() {
             match local::LocalSkill::from_dir(&dir) {
                 Ok(skill) => {
@@ -295,37 +384,27 @@ pub async fn create_skills(
     }
 
     // -- Phase B: Construct subagent skill from loaded tools --
-    //
-    // Now that all non-subagent skills are loaded, flatten their tools
-    // into a single list.  SubagentSkill will distribute these to each
-    // subagent based on its `tools` filter config.
-    //
-    // Built-in subagents (planner, researcher) are always included.
-    // User-defined subagents from dyson.json are appended after them,
-    // so user configs can override built-ins by using the same name.
-    //
-    // Allowlist semantics: when `skills.builtin.tools` is set to an
-    // explicit non-empty list (i.e. the operator picked a subset via
-    // the SPA's tool-picker), the SAME list also gates subagents,
-    // coder, and orchestrators — the picker collapses all of them
-    // into one checklist, so a name that's missing from the list
-    // means "the operator turned this off."  Sentinel values (empty
-    // tools list = "all builtins") leave subagents alone.
-    let allowlist = derive_subagent_allowlist(&settings.skills);
+    let allowlist = if cyber_mode {
+        Some(
+            crate::cyber::CYBER_SUBAGENT_TOOLS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        )
+    } else {
+        derive_subagent_allowlist(&settings.skills)
+    };
 
     let builtin_count = subagent::builtin_subagent_configs().len();
     let mut all_subagent_configs = subagent::builtin_subagent_configs();
-    all_subagent_configs.extend(subagent_configs);
+    if !cyber_mode {
+        all_subagent_configs.extend(subagent_configs);
+    }
     if let Some(allow) = allowlist.as_ref() {
         all_subagent_configs.retain(|c| allow.contains(&c.name));
     }
 
     {
-        // Specialist subagents (security_engineer, etc.) filter `parent_tools`
-        // via `direct_tool_names`.  AST/security tools used to be appended
-        // here as "subagent-only" extras; they now live on BuiltinSkill so
-        // the base agent can reach them too, and the orchestrator filter
-        // still picks them up from the regular skill tool list.
         let parent_tools: Vec<std::sync::Arc<dyn crate::tool::Tool>> = skills
             .iter()
             .flat_map(|s| s.tools().iter().cloned())
@@ -333,8 +412,9 @@ pub async fn create_skills(
 
         tracing::info!(
             builtin_subagents = builtin_count,
-            user_subagents = all_subagent_configs.len() - builtin_count,
+            user_subagents = all_subagent_configs.len().saturating_sub(builtin_count),
             parent_tools = parent_tools.len(),
+            cyber_mode,
             "constructing subagent skill"
         );
 
@@ -353,7 +433,7 @@ pub async fn create_skills(
         }
     }
 
-    skills
+    (skills, remote_http_mcp_tools)
 }
 
 /// Derive the unified subagent/coder/orchestrator allowlist from the

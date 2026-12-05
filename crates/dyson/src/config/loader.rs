@@ -12,6 +12,7 @@ use dyson_core::error::Result;
 pub use files::persist_model_selection;
 use files::{load_config, try_discover_config};
 use parsing::build_settings;
+pub use parsing::enforce_cyber_settings;
 use secrets::resolve_api_keys;
 use std::path::Path;
 use validation::validate_agent_model;

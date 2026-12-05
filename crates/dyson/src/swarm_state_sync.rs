@@ -6,7 +6,7 @@
 //! bytes to the parent swarm where they are sealed under the owning user's
 //! key.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,10 +14,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use dyson_common::state_sync::{has_hidden_or_unclean_component, is_durable_state_path};
-use serde::Serialize;
+use dyson_cyber::ledger_hold::{LedgerHold, WAIT as LEDGER_HOLD_WAIT, fresh_restore_id};
+use dyson_cyber_ledger::Receipt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_SYNC_FILE_BYTES: u64 = 5 * 1024 * 1024;
+/// Cyber mode cap (16 MiB, matching sidecar's `HOME_MAX_FILE` and Swarm's
+/// 25 MiB base64 JSON envelope) so 8 MiB run reports and Strix/Mantis native
+/// history projections are never silently skipped while ledger segments stay
+/// well within cap at 256 KiB.
+pub(crate) const CYBER_MAX_SYNC_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const CYBER_SEEN_FILE: &str = ".dyson-cyber-sync-seen.json";
 const STATE_FILE_PATH: &str = "/v1/internal/state/file";
 const MODEL_SELECTION_PATH: &str = "/v1/internal/model-selection";
 
@@ -46,6 +55,353 @@ struct SyncRoot {
 
 static CONFIG: OnceLock<Arc<Mutex<Option<StateSyncConfig>>>> = OnceLock::new();
 static STATUS: OnceLock<Arc<Mutex<StateSyncStatus>>> = OnceLock::new();
+static CYBER_TRACKER: OnceLock<Arc<CyberSyncTracker>> = OnceLock::new();
+type FlushReply = tokio::sync::oneshot::Sender<FlushResult>;
+static FLUSH_TX: OnceLock<Mutex<Option<tokio::sync::mpsc::UnboundedSender<FlushReply>>>> =
+    OnceLock::new();
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct FlushResult {
+    pub configured: bool,
+    pub pushed: u64,
+    pub failed: u64,
+    pub diverged: Vec<String>,
+    pub fully_mirrored: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct RestoreRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restore_id: Option<String>,
+    #[serde(default)]
+    replaying: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CyberSeenDisk {
+    instance_id: String,
+    #[serde(default)]
+    receipts: BTreeMap<String, Receipt>,
+    #[serde(default)]
+    diverged: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restore: Option<RestoreRecord>,
+}
+
+#[derive(Default)]
+struct CyberSyncInner {
+    workspace: Option<PathBuf>,
+    instance_id: Option<String>,
+    loaded: bool,
+    /// Workspace-relative path -> SHA-256 receipt of last accepted upload.
+    receipts: BTreeMap<String, Receipt>,
+    /// Sync key (`"<ns>:<rel>"`) -> `"<ns>/<rel>"` for files Swarm refused
+    /// with HTTP 409 Conflict.
+    diverged: BTreeMap<String, String>,
+    restore: RestoreRecord,
+    not_applicable: bool,
+    configured_since_start: bool,
+}
+
+/// Cyber-mode mirror durability tracker: upload receipts, 409 divergence list,
+/// restore tracking, and the exclusive `replay.lock`/`replay.gen` ledger hold.
+#[derive(Default)]
+pub struct CyberSyncTracker {
+    inner: Mutex<CyberSyncInner>,
+    ledger_hold: Mutex<LedgerHold>,
+}
+
+impl CyberSyncTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn bind_workspace(&self, workspace: PathBuf, instance_id: Option<String>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = guard.workspace.as_ref() != Some(&workspace)
+            || (instance_id.is_some() && guard.instance_id != instance_id);
+        guard.workspace = Some(workspace.clone());
+        if let Some(id) = instance_id.filter(|s| !s.trim().is_empty()) {
+            guard.instance_id = Some(id);
+        }
+        if changed || !guard.loaded {
+            Self::load_locked(&mut guard, &workspace);
+        }
+    }
+
+    fn load_locked(guard: &mut CyberSyncInner, workspace: &Path) {
+        guard.loaded = true;
+        let path = workspace.join(CYBER_SEEN_FILE);
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(disk) = serde_json::from_slice::<CyberSeenDisk>(&bytes) else {
+            return;
+        };
+        let Some(expected_id) = guard.instance_id.as_deref().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if disk.instance_id != expected_id {
+            return;
+        }
+        guard.receipts = disk.receipts;
+        guard.diverged = disk.diverged;
+        if let Some(restore) = disk.restore {
+            guard.restore = restore;
+        }
+    }
+
+    fn save_locked(guard: &CyberSyncInner) {
+        let Some(workspace) = guard.workspace.as_deref() else {
+            return;
+        };
+        let Some(instance_id) = guard.instance_id.as_deref().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let disk = CyberSeenDisk {
+            instance_id: instance_id.to_owned(),
+            receipts: guard.receipts.clone(),
+            diverged: guard.diverged.clone(),
+            restore: Some(guard.restore.clone()),
+        };
+        let Ok(bytes) = serde_json::to_vec(&disk) else {
+            return;
+        };
+        let tmp = workspace.join(format!("{CYBER_SEEN_FILE}.tmp"));
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, workspace.join(CYBER_SEEN_FILE));
+        }
+    }
+
+    pub fn record_accepted(&self, namespace: &str, key: &str, rel_path: &str, body: Option<&[u8]>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.diverged.remove(key);
+        if namespace == "workspace" {
+            match body {
+                Some(bytes) => {
+                    let sha256 = hex::encode(Sha256::digest(bytes));
+                    guard.receipts.insert(
+                        rel_path.to_owned(),
+                        Receipt {
+                            len: bytes.len() as u64,
+                            sha256,
+                        },
+                    );
+                }
+                None => {
+                    guard.receipts.remove(rel_path);
+                }
+            }
+        }
+        Self::save_locked(&guard);
+    }
+
+    pub fn record_diverged(&self, namespace: &str, key: &str, rel_path: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .diverged
+            .insert(key.to_owned(), format!("{namespace}/{rel_path}"));
+        Self::save_locked(&guard);
+    }
+
+    pub fn diverged_paths(&self) -> Vec<String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<String> = guard.diverged.values().cloned().collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    pub fn receipts_for_prefix(&self, prefix: &str) -> BTreeMap<String, Receipt> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .receipts
+            .iter()
+            .filter(|(path, _)| path.starts_with(prefix))
+            .map(|(path, r)| (path.clone(), r.clone()))
+            .collect()
+    }
+
+    /// Record that Swarm started replaying a state file via `/api/admin/state/file`.
+    pub fn note_state_file(&self, workspace: &Path) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.workspace.is_none() {
+            guard.workspace = Some(workspace.to_path_buf());
+        }
+        guard.restore.replaying = true;
+        guard.not_applicable = false;
+        Self::save_locked(&guard);
+    }
+
+    /// Hold `<workspace>/.glitch-ledger/replay.lock` exclusively and bump
+    /// `replay.gen` once per replay while Swarm replays `kb/ledger/*`.
+    pub fn hold_ledger_blocking(
+        &self,
+        workspace: &Path,
+        wait: Duration,
+    ) -> std::io::Result<()> {
+        let mut hold = self.ledger_hold.lock().unwrap_or_else(|e| e.into_inner());
+        hold.acquire(workspace, wait)
+    }
+
+    /// Update restore state from `/api/admin/configure`'s `state_restore` field
+    /// (`"pending"`, `"complete"`, `"not_applicable"`, or absent) and release
+    /// `replay.lock` once replay is no longer active.
+    pub fn note_configure(&self, workspace: &Path, state_restore: Option<&str>, instance_id: Option<&str>) {
+        let release = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.workspace.is_none() {
+                guard.workspace = Some(workspace.to_path_buf());
+            }
+            if let Some(id) = instance_id.filter(|s| !s.trim().is_empty()) {
+                guard.instance_id = Some(id.to_owned());
+            }
+            guard.configured_since_start = true;
+            match state_restore {
+                Some("pending") => {
+                    guard.restore.replaying = true;
+                    guard.not_applicable = false;
+                }
+                Some("complete") => {
+                    if guard.restore.replaying || guard.restore.restore_id.is_none() {
+                        guard.restore.restore_id =
+                            Some(fresh_restore_id(guard.restore.restore_id.as_deref()));
+                    }
+                    guard.restore.replaying = false;
+                    guard.not_applicable = false;
+                }
+                Some("not_applicable") => {
+                    if guard.restore.replaying {
+                        tracing::warn!(
+                            "cyber state-sync: ignoring state_restore=not_applicable while replay is in progress"
+                        );
+                    } else {
+                        guard.not_applicable = true;
+                    }
+                }
+                _ => {}
+            }
+            Self::save_locked(&guard);
+            !guard.restore.replaying
+        };
+        if release {
+            self.ledger_hold
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release();
+        }
+    }
+
+    pub fn ledger_held(&self) -> bool {
+        self.ledger_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .held()
+    }
+
+    /// Build the JSON payload consumed by `dyson_cyber_ledger::MirrorStatus::parse`.
+    pub fn mirror_status_json(&self, prefix: &str) -> serde_json::Value {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let receipts: BTreeMap<String, Receipt> = guard
+            .receipts
+            .iter()
+            .filter(|(path, _)| path.starts_with(prefix))
+            .map(|(path, r)| (path.clone(), r.clone()))
+            .collect();
+        let mut diverged: Vec<String> = guard.diverged.values().cloned().collect();
+        diverged.sort();
+        diverged.dedup();
+        let restore = if guard.restore.replaying {
+            "pending"
+        } else if guard.not_applicable {
+            "not_applicable"
+        } else if guard.restore.restore_id.is_some() {
+            "complete"
+        } else {
+            "not_applicable"
+        };
+        serde_json::json!({
+            "configured_since_start": guard.configured_since_start,
+            "restore": restore,
+            "restore_id": guard.restore.restore_id,
+            "receipts": receipts,
+            "diverged": diverged,
+        })
+    }
+}
+
+pub fn cyber_tracker() -> Arc<CyberSyncTracker> {
+    CYBER_TRACKER
+        .get_or_init(|| Arc::new(CyberSyncTracker::new()))
+        .clone()
+}
+
+/// In-process `MirrorSource` wired into `LedgerService` in cyber mode.
+pub fn cyber_mirror_source() -> dyson_cyber::ledger::MirrorSource {
+    let tracker = cyber_tracker();
+    Arc::new(move || Ok(tracker.mirror_status_json("kb/ledger/")))
+}
+
+pub fn note_cyber_state_file(workspace: &Path) {
+    cyber_tracker().note_state_file(workspace);
+}
+
+pub async fn hold_cyber_ledger(workspace: &Path) -> std::io::Result<()> {
+    let tracker = cyber_tracker();
+    let ws = workspace.to_path_buf();
+    tokio::task::spawn_blocking(move || tracker.hold_ledger_blocking(&ws, LEDGER_HOLD_WAIT))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+pub fn note_cyber_configure(
+    workspace: &Path,
+    state_restore: Option<&str>,
+    instance_id: Option<&str>,
+) {
+    cyber_tracker().note_configure(workspace, state_restore, instance_id);
+}
+
+/// Trigger an immediate synchronous sync pass and wait for it to finish.
+/// Used by `POST /api/admin/state/flush` before in-place rolling updates.
+pub async fn flush() -> FlushResult {
+    let tx = FLUSH_TX
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let Some(tx) = tx else {
+        let configured = config_snapshot().is_some();
+        return FlushResult {
+            configured,
+            pushed: 0,
+            failed: 0,
+            diverged: cyber_tracker().diverged_paths(),
+            fully_mirrored: configured,
+        };
+    };
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if tx.send(reply_tx).is_err() {
+        let configured = config_snapshot().is_some();
+        return FlushResult {
+            configured,
+            pushed: 0,
+            failed: 1,
+            diverged: cyber_tracker().diverged_paths(),
+            fully_mirrored: false,
+        };
+    }
+    match tokio::time::timeout(Duration::from_secs(120), reply_rx).await {
+        Ok(Ok(res)) => res,
+        _ => FlushResult {
+            configured: config_snapshot().is_some(),
+            pushed: 0,
+            failed: 1,
+            diverged: cyber_tracker().diverged_paths(),
+            fully_mirrored: false,
+        },
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct StateSyncStatus {
@@ -163,31 +519,75 @@ fn record_error(error: impl Into<String>) {
 }
 
 pub fn spawn_worker(workspace: PathBuf, chats: PathBuf) {
+    spawn_worker_with_mode(workspace, chats, false, None);
+}
+
+pub fn spawn_worker_with_mode(
+    workspace: PathBuf,
+    chats: PathBuf,
+    cyber: bool,
+    instance_id: Option<String>,
+) {
     let config = install_unconfigured();
+    let tracker = cyber.then(|| {
+        let t = cyber_tracker();
+        t.bind_workspace(workspace.clone(), instance_id);
+        t
+    });
+    let (flush_tx, mut flush_rx) = tokio::sync::mpsc::unbounded_channel::<FlushReply>();
+    if let Ok(mut slot) = FLUSH_TX.get_or_init(|| Mutex::new(None)).lock() {
+        *slot = Some(flush_tx);
+    }
     let _handle = tokio::spawn(async move {
-        let mut worker = StateSyncWorker::new(vec![
-            SyncRoot {
-                namespace: "workspace",
-                path: workspace,
-            },
-            SyncRoot {
-                namespace: "chats",
-                path: chats,
-            },
-        ]);
+        let mut worker = StateSyncWorker::new_with_cyber(
+            vec![
+                SyncRoot {
+                    namespace: "workspace",
+                    path: workspace,
+                },
+                SyncRoot {
+                    namespace: "chats",
+                    path: chats,
+                },
+            ],
+            tracker,
+        );
         let mut last_config: Option<StateSyncConfig> = None;
         loop {
+            let mut pending_flushes = Vec::new();
+            tokio::select! {
+                _ = tokio::time::sleep(SYNC_INTERVAL) => {}
+                Some(reply) = flush_rx.recv() => {
+                    pending_flushes.push(reply);
+                    while let Ok(extra) = flush_rx.try_recv() {
+                        pending_flushes.push(extra);
+                    }
+                }
+            }
             let current = config.lock().ok().and_then(|guard| guard.clone());
-            if let Some(cfg) = current {
+            let result = if let Some(cfg) = current {
                 if last_config.as_ref() != Some(&cfg) {
                     worker.clear_sent();
                     last_config = Some(cfg.clone());
                 }
-                worker.sync_once(&cfg).await;
+                worker.sync_once(&cfg).await
             } else {
                 last_config = None;
+                FlushResult {
+                    configured: false,
+                    pushed: 0,
+                    failed: 0,
+                    diverged: worker
+                        .cyber
+                        .as_ref()
+                        .map(|t| t.diverged_paths())
+                        .unwrap_or_default(),
+                    fully_mirrored: false,
+                }
+            };
+            for reply in pending_flushes {
+                let _ = reply.send(result.clone());
             }
-            tokio::time::sleep(SYNC_INTERVAL).await;
         }
     });
 }
@@ -230,6 +630,10 @@ struct RetryState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PushOutcome {
     Accepted,
+    /// HTTP 409 Conflict in cyber mode: Swarm refused a diverged ledger
+    /// segment or file. Acknowledge current stamp so we do not retry hot,
+    /// record in `diverged`, and leave any prior accepted receipt intact.
+    Diverged,
     /// Deterministic client-side rejection (4xx other than 408/429):
     /// retrying the same bytes cannot succeed.
     Rejected,
@@ -237,31 +641,50 @@ enum PushOutcome {
     Transient,
 }
 
-#[derive(Debug)]
 struct StateSyncWorker {
     roots: Vec<SyncRoot>,
     sent: BTreeMap<String, FileStamp>,
     retry: BTreeMap<String, RetryState>,
+    /// Present only in cyber mode; `None` keeps ordinary Dyson sync unchanged.
+    cyber: Option<Arc<CyberSyncTracker>>,
+    /// Per-session mtime watermark for Strix/Mantis native history projections.
+    native_seen: HashMap<PathBuf, SystemTime>,
 }
 
 impl StateSyncWorker {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(roots: Vec<SyncRoot>) -> Self {
+        Self::new_with_cyber(roots, None)
+    }
+
+    fn new_with_cyber(roots: Vec<SyncRoot>, cyber: Option<Arc<CyberSyncTracker>>) -> Self {
         Self {
             roots,
             sent: BTreeMap::new(),
             retry: BTreeMap::new(),
+            cyber,
+            native_seen: HashMap::new(),
+        }
+    }
+
+    fn max_file_bytes(&self) -> u64 {
+        if self.cyber.is_some() {
+            CYBER_MAX_SYNC_FILE_BYTES
+        } else {
+            MAX_SYNC_FILE_BYTES
         }
     }
 
     fn clear_sent(&mut self) {
         self.sent.clear();
         self.retry.clear();
+        self.native_seen.clear();
     }
 
     /// Record a push outcome for `key`, returning `true` when accepted.
     fn note_outcome(&mut self, key: &str, stamp: FileStamp, outcome: PushOutcome) -> bool {
         match outcome {
-            PushOutcome::Accepted => {
+            PushOutcome::Accepted | PushOutcome::Diverged => {
                 self.retry.remove(key);
                 true
             }
@@ -314,7 +737,11 @@ impl StateSyncWorker {
         }
     }
 
-    async fn sync_once(&mut self, config: &StateSyncConfig) {
+    async fn sync_once(&mut self, config: &StateSyncConfig) -> FlushResult {
+        let mut pushed = 0u64;
+        let mut failed = 0u64;
+        let is_cyber = self.cyber.is_some();
+        let max_bytes = self.max_file_bytes();
         // The recursive directory walk is synchronous fs work — run it on
         // the blocking pool so a big tree doesn't stall the async runtime
         // every 5 seconds.
@@ -323,7 +750,17 @@ impl StateSyncWorker {
             Ok(files) => files,
             Err(e) => {
                 tracing::warn!(error = %e, "state-sync: file walk task failed");
-                return;
+                return FlushResult {
+                    configured: true,
+                    pushed: 0,
+                    failed: 1,
+                    diverged: self
+                        .cyber
+                        .as_ref()
+                        .map(|t| t.diverged_paths())
+                        .unwrap_or_default(),
+                    fully_mirrored: false,
+                };
             }
         };
         let current_keys: BTreeSet<String> = files.iter().map(|file| file.key.clone()).collect();
@@ -333,7 +770,7 @@ impl StateSyncWorker {
                 self.retry.remove(&file.key);
                 continue;
             }
-            if file.stamp.len > MAX_SYNC_FILE_BYTES {
+            if file.stamp.len > max_bytes {
                 continue;
             }
             if !self.eligible(&file.key, Some(file.stamp)) {
@@ -342,10 +779,31 @@ impl StateSyncWorker {
             let Ok(bytes) = tokio::fs::read(&file.abs_path).await else {
                 continue;
             };
-            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SYNC_FILE_BYTES {
+            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
                 continue;
             }
-            let outcome = post_state_file(config, &file, Some(&bytes), false).await;
+            let outcome = post_state_file(config, &file, Some(&bytes), false, is_cyber).await;
+            match outcome {
+                PushOutcome::Accepted => {
+                    pushed += 1;
+                    if let Some(tracker) = &self.cyber {
+                        tracker.record_accepted(
+                            file.namespace,
+                            &file.key,
+                            &file.rel_path,
+                            Some(&bytes),
+                        );
+                    }
+                }
+                PushOutcome::Diverged => {
+                    if let Some(tracker) = &self.cyber {
+                        tracker.record_diverged(file.namespace, &file.key, &file.rel_path);
+                    }
+                }
+                PushOutcome::Rejected | PushOutcome::Transient => {
+                    failed += 1;
+                }
+            }
             if self.note_outcome(&file.key, file.stamp, outcome) {
                 self.sent.insert(file.key, file.stamp);
             }
@@ -380,8 +838,19 @@ impl StateSyncWorker {
                 },
                 mime: None,
             };
-            match post_state_file(config, &tombstone, None, true).await {
+            match post_state_file(config, &tombstone, None, true, is_cyber).await {
                 PushOutcome::Accepted => {
+                    pushed += 1;
+                    if let Some(tracker) = &self.cyber {
+                        tracker.record_accepted(tombstone.namespace, &key, &tombstone.rel_path, None);
+                    }
+                    self.sent.remove(&key);
+                    self.retry.remove(&key);
+                }
+                PushOutcome::Diverged => {
+                    if let Some(tracker) = &self.cyber {
+                        tracker.record_diverged(tombstone.namespace, &key, &tombstone.rel_path);
+                    }
                     self.sent.remove(&key);
                     self.retry.remove(&key);
                 }
@@ -395,10 +864,196 @@ impl StateSyncWorker {
                     self.retry.remove(&key);
                 }
                 PushOutcome::Transient => {
+                    failed += 1;
                     let _ = self.note_outcome(&key, tombstone.stamp, PushOutcome::Transient);
                 }
             }
         }
+
+        // Cyber mode: project Strix and Mantis SQLite native histories into
+        // the `chats` namespace using `dyson-native-history`.
+        if let Some(tracker) = self.cyber.clone()
+            && let Some(ws_root) = self
+                .roots
+                .iter()
+                .find(|r| r.namespace == "workspace")
+                .map(|r| r.path.clone())
+        {
+            let (native_pushed, native_failed) = self
+                .sync_cyber_native_histories(config, &ws_root, &tracker)
+                .await;
+            pushed += native_pushed;
+            failed += native_failed;
+        }
+
+        let diverged = self
+            .cyber
+            .as_ref()
+            .map(|t| t.diverged_paths())
+            .unwrap_or_default();
+        FlushResult {
+            configured: true,
+            pushed,
+            failed,
+            diverged,
+            fully_mirrored: failed == 0,
+        }
+    }
+
+    async fn sync_cyber_native_histories(
+        &mut self,
+        config: &StateSyncConfig,
+        workspace: &Path,
+        tracker: &CyberSyncTracker,
+    ) -> (u64, u64) {
+        let mut pushed = 0u64;
+        let mut failed = 0u64;
+        let ws = workspace.to_path_buf();
+        let discovered = tokio::task::spawn_blocking(move || {
+            let strix: Vec<_> = dyson_native_history::strix_databases(&ws)
+                .into_iter()
+                .filter_map(|found| {
+                    let rel = found
+                        .dir
+                        .strip_prefix(&ws)
+                        .ok()?
+                        .to_str()?
+                        .replace('/', "_");
+                    Some((found.db, rel, found.stamp))
+                })
+                .collect();
+            let mantis: Vec<_> = dyson_native_history::mantis_databases(&ws)
+                .into_iter()
+                .filter_map(|found| {
+                    let rel = found.dir.strip_prefix(&ws).ok()?.to_str()?.to_owned();
+                    let run_key = format!("run-{}", hex::encode(Sha256::digest(rel.as_bytes())));
+                    let source = found
+                        .db
+                        .strip_prefix(&ws)
+                        .unwrap_or(&found.db)
+                        .to_string_lossy()
+                        .into_owned();
+                    Some((found.db, run_key, source, found.stamp))
+                })
+                .collect();
+            (strix, mantis)
+        })
+        .await;
+        let Ok((strix_dbs, mantis_dbs)) = discovered else {
+            return (0, 1);
+        };
+
+        for (db, run, stamp) in strix_dbs {
+            match dyson_native_history::strix::read_projection(&db).await {
+                Ok(sessions) => {
+                    for (agent, bytes) in sessions {
+                        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > CYBER_MAX_SYNC_FILE_BYTES
+                        {
+                            continue;
+                        }
+                        let source_path = db.join(&agent);
+                        if self
+                            .native_seen
+                            .get(&source_path)
+                            .is_some_and(|prior| *prior >= stamp)
+                        {
+                            continue;
+                        }
+                        let rel_path = format!("strix/{run}/{agent}.jsonl");
+                        let key = format!("chats:{rel_path}");
+                        let snapshot = FileSnapshot {
+                            key: key.clone(),
+                            namespace: "chats",
+                            rel_path: rel_path.clone(),
+                            abs_path: source_path.clone(),
+                            stamp: FileStamp {
+                                len: bytes.len() as u64,
+                                modified_ns: stamp
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_nanos())
+                                    .unwrap_or(0),
+                            },
+                            mime: Some("application/x-ndjson"),
+                        };
+                        match post_state_file(config, &snapshot, Some(&bytes), false, true).await {
+                            PushOutcome::Accepted => {
+                                pushed += 1;
+                                tracker.record_accepted("chats", &key, &rel_path, Some(&bytes));
+                                self.native_seen.insert(source_path, stamp);
+                            }
+                            PushOutcome::Diverged => {
+                                tracker.record_diverged("chats", &key, &rel_path);
+                                self.native_seen.insert(source_path, stamp);
+                            }
+                            PushOutcome::Rejected | PushOutcome::Transient => {
+                                failed += 1;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    failed += 1;
+                    tracing::warn!(path = %db.display(), %error, "cyber state-sync: Strix native history projection failed");
+                }
+            }
+        }
+
+        for (db, run, source, stamp) in mantis_dbs {
+            match dyson_native_history::mantis::read_projection(&db, &source).await {
+                Ok(sessions) => {
+                    for (session, bytes) in sessions {
+                        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > CYBER_MAX_SYNC_FILE_BYTES
+                        {
+                            continue;
+                        }
+                        let source_path = db.join(&session);
+                        if self
+                            .native_seen
+                            .get(&source_path)
+                            .is_some_and(|prior| *prior >= stamp)
+                        {
+                            continue;
+                        }
+                        let rel_path = format!("mantis/{run}/{session}.jsonl");
+                        let key = format!("chats:{rel_path}");
+                        let snapshot = FileSnapshot {
+                            key: key.clone(),
+                            namespace: "chats",
+                            rel_path: rel_path.clone(),
+                            abs_path: source_path.clone(),
+                            stamp: FileStamp {
+                                len: bytes.len() as u64,
+                                modified_ns: stamp
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_nanos())
+                                    .unwrap_or(0),
+                            },
+                            mime: Some("application/x-ndjson"),
+                        };
+                        match post_state_file(config, &snapshot, Some(&bytes), false, true).await {
+                            PushOutcome::Accepted => {
+                                pushed += 1;
+                                tracker.record_accepted("chats", &key, &rel_path, Some(&bytes));
+                                self.native_seen.insert(source_path, stamp);
+                            }
+                            PushOutcome::Diverged => {
+                                tracker.record_diverged("chats", &key, &rel_path);
+                                self.native_seen.insert(source_path, stamp);
+                            }
+                            PushOutcome::Rejected | PushOutcome::Transient => {
+                                failed += 1;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    failed += 1;
+                    tracing::warn!(path = %db.display(), %error, "cyber state-sync: Mantis native history projection failed");
+                }
+            }
+        }
+
+        (pushed, failed)
     }
 }
 
@@ -419,6 +1074,7 @@ async fn post_state_file(
     file: &FileSnapshot,
     body: Option<&[u8]>,
     deleted: bool,
+    cyber: bool,
 ) -> PushOutcome {
     let upload = StateFileUpload {
         namespace: file.namespace,
@@ -441,6 +1097,14 @@ async fn post_state_file(
         }
         Ok(resp) => {
             let status = resp.status();
+            if cyber && status == reqwest::StatusCode::CONFLICT {
+                tracing::warn!(
+                    namespace = %file.namespace,
+                    path = %file.rel_path,
+                    "cyber state-sync: swarm refused diverged file (409)"
+                );
+                return PushOutcome::Diverged;
+            }
             let error = format!("swarm rejected file push: {status}");
             tracing::warn!(
                 status = %status,
@@ -1044,5 +1708,257 @@ mod tests {
         assert_eq!(tombstone["path"], "MEMORY.md");
         assert_eq!(tombstone["deleted"], true);
         assert!(tombstone.get("body_b64").is_none());
+    }
+
+    #[tokio::test]
+    async fn cyber_sync_tracks_receipts_and_records_409_as_diverged() {
+        let server = MockServer::start().await;
+        // First push succeeds with 204; second push (modified file) gets 409 Conflict.
+        Mock::given(method("POST"))
+            .and(path("/state"))
+            .respond_with(ResponseTemplate::new(204))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/state"))
+            .respond_with(ResponseTemplate::new(409))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let seg_dir = dir.path().join("kb/ledger/inv1/segments");
+        std::fs::create_dir_all(&seg_dir).unwrap();
+        let seg = seg_dir.join("0001.jsonl");
+        std::fs::write(&seg, "{\"seq\":1}\n").unwrap();
+
+        let tracker = Arc::new(CyberSyncTracker::new());
+        tracker.bind_workspace(dir.path().to_path_buf(), Some("inst-1".into()));
+        let cfg = StateSyncConfig {
+            url: format!("{}/state", server.uri()),
+            token: "st_test".into(),
+        };
+        let mut worker = StateSyncWorker::new_with_cyber(
+            vec![SyncRoot {
+                namespace: "workspace",
+                path: dir.path().to_path_buf(),
+            }],
+            Some(Arc::clone(&tracker)),
+        );
+
+        let first = worker.sync_once(&cfg).await;
+        assert_eq!(first.pushed, 1);
+        assert_eq!(first.failed, 0);
+        assert!(first.diverged.is_empty());
+
+        let status1 = tracker.mirror_status_json("kb/ledger/");
+        let rel = "kb/ledger/inv1/segments/0001.jsonl";
+        let orig_sha = status1["receipts"][rel]["sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(orig_sha.len(), 64);
+        assert!(dir.path().join(CYBER_SEEN_FILE).exists());
+
+        // Modify the segment and trigger a 409 conflict from Swarm.
+        std::fs::write(&seg, "{\"seq\":1,\"mutated\":true}\n").unwrap();
+        let second = worker.sync_once(&cfg).await;
+        let expected_diverged = format!("workspace/{rel}");
+        assert_eq!(
+            second.failed, 0,
+            "409 must be recorded as diverged, not generic failure"
+        );
+        assert_eq!(second.diverged, vec![expected_diverged.clone()]);
+
+        let status2 = tracker.mirror_status_json("kb/ledger/");
+        assert_eq!(
+            status2["receipts"][rel]["sha256"].as_str(),
+            Some(orig_sha.as_str()),
+            "409 must not overwrite the previously accepted receipt"
+        );
+        assert_eq!(status2["diverged"], serde_json::json!([expected_diverged]));
+
+        // Verify MirrorStatus::parse round-trips receipts & diverged cleanly.
+        let parsed = dyson_cyber_ledger::MirrorStatus::parse(&status2);
+        assert_eq!(
+            parsed
+                .receipts
+                .get("inv1/segments/0001.jsonl")
+                .map(|r| r.sha256.as_str()),
+            Some(orig_sha.as_str())
+        );
+        assert_eq!(parsed.diverged, vec!["inv1/segments/0001.jsonl".to_owned()]);
+
+        // Subsequent tick without changes does not hot-loop the diverged file.
+        let count_before = server.received_requests().await.unwrap().len();
+        let third = worker.sync_once(&cfg).await;
+        assert_eq!(third.failed, 0);
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            count_before
+        );
+    }
+
+    #[test]
+    fn cyber_sync_holds_ledger_lock_and_bumps_generation_until_configure_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = CyberSyncTracker::new();
+        tracker.bind_workspace(dir.path().to_path_buf(), Some("inst-1".into()));
+
+        tracker
+            .hold_ledger_blocking(dir.path(), LEDGER_HOLD_WAIT)
+            .unwrap();
+        tracker.note_state_file(dir.path());
+        let status = tracker.mirror_status_json("kb/ledger/");
+        assert_eq!(status["restore"], "pending");
+        assert!(tracker.ledger_held());
+
+        let gen_path = dir.path().join(".glitch-ledger/replay.gen");
+        assert!(gen_path.exists(), "replay.gen must be written during replay");
+        let lock_file = std::fs::File::open(dir.path().join(".glitch-ledger/replay.lock")).unwrap();
+        assert!(
+            lock_file.try_lock().is_err(),
+            "replay.lock must stay held until configure reports complete"
+        );
+
+        tracker.note_configure(dir.path(), Some("complete"), Some("inst-1"));
+        assert!(!tracker.ledger_held());
+        let status_done = tracker.mirror_status_json("kb/ledger/");
+        assert_eq!(status_done["restore"], "complete");
+        assert_eq!(status_done["configured_since_start"], true);
+        let parsed = dyson_cyber_ledger::MirrorStatus::parse(&status_done);
+        assert!(matches!(
+            parsed.restore_signal(),
+            dyson_cyber_ledger::RestoreSignal::Complete { .. }
+        ));
+        assert!(
+            lock_file.try_lock().is_ok(),
+            "replay.lock must be released once configure reports complete"
+        );
+        let _ = lock_file.unlock();
+    }
+
+    #[tokio::test]
+    async fn cyber_sync_projects_strix_and_mantis_native_histories_only_in_cyber_mode() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/state"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let strix_run_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let strix_state = dir
+            .path()
+            .join(format!("kb/testing/{strix_run_id}/strix_runs/run_1/.state"));
+        std::fs::create_dir_all(&strix_state).unwrap();
+        let strix_db = rusqlite::Connection::open(strix_state.join("agents.db")).unwrap();
+        strix_db
+            .execute_batch(
+                "CREATE TABLE agent_messages (id INTEGER PRIMARY KEY, session_id TEXT, message_data TEXT, created_at TEXT);
+                 INSERT INTO agent_messages (session_id, message_data, created_at)
+                 VALUES ('root_agent', '{\"role\":\"assistant\",\"content\":\"Found XSS\"}', '2026-01-01 00:00:00');",
+            )
+            .unwrap();
+        drop(strix_db);
+
+        let mantis_run_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mantis_state = dir
+            .path()
+            .join(format!("kb/testing/{mantis_run_id}/.state"));
+        std::fs::create_dir_all(&mantis_state).unwrap();
+        let mantis_db = rusqlite::Connection::open(mantis_state.join("sessions.db")).unwrap();
+        mantis_db
+            .execute_batch(
+                "CREATE TABLE events (id TEXT, app_name TEXT, user_id TEXT, session_id TEXT, timestamp REAL, event_data TEXT);
+                 INSERT INTO events (id, app_name, user_id, session_id, timestamp, event_data)
+                 VALUES ('ev1', 'mantis', 'u1', 's1', 1700000000.0, '{\"author\":\"model\",\"content\":{\"parts\":[{\"text\":\"Reviewed repo\"}]}}');",
+            )
+            .unwrap();
+        drop(mantis_db);
+
+        let cfg = StateSyncConfig {
+            url: format!("{}/state", server.uri()),
+            token: "st_test".into(),
+        };
+
+        // Ordinary mode: does NOT project chats/strix/... or chats/mantis/...
+        let mut ordinary = StateSyncWorker::new(vec![SyncRoot {
+            namespace: "workspace",
+            path: dir.path().to_path_buf(),
+        }]);
+        ordinary.sync_once(&cfg).await;
+        let ordinary_reqs = server.received_requests().await.unwrap();
+        let ordinary_chat_pushes: Vec<Value> = ordinary_reqs
+            .iter()
+            .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
+            .filter(|v| v["namespace"] == "chats")
+            .collect();
+        assert!(
+            ordinary_chat_pushes.is_empty(),
+            "ordinary Dyson must not project Strix/Mantis native histories"
+        );
+
+        // Cyber mode: projects BOTH Strix and Mantis native histories to namespace "chats".
+        let tracker = Arc::new(CyberSyncTracker::new());
+        tracker.bind_workspace(dir.path().to_path_buf(), Some("inst-1".into()));
+        let mut cyber_worker = StateSyncWorker::new_with_cyber(
+            vec![SyncRoot {
+                namespace: "workspace",
+                path: dir.path().to_path_buf(),
+            }],
+            Some(tracker),
+        );
+        cyber_worker.sync_once(&cfg).await;
+        let all_reqs = server.received_requests().await.unwrap();
+        let strix_projected: Vec<Value> = all_reqs
+            .iter()
+            .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
+            .filter(|v| {
+                v["namespace"] == "chats"
+                    && v["path"]
+                        .as_str()
+                        .is_some_and(|p| p.starts_with("strix/"))
+            })
+            .collect();
+        let mantis_projected: Vec<Value> = all_reqs
+            .iter()
+            .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
+            .filter(|v| {
+                v["namespace"] == "chats"
+                    && v["path"]
+                        .as_str()
+                        .is_some_and(|p| p.starts_with("mantis/"))
+            })
+            .collect();
+        assert!(
+            !strix_projected.is_empty(),
+            "cyber mode must project Strix native history under chats/strix/"
+        );
+        assert!(
+            !mantis_projected.is_empty(),
+            "cyber mode must project Mantis native history under chats/mantis/"
+        );
+    }
+
+    #[test]
+    fn cyber_sync_raises_file_cap_while_ordinary_stays_at_5mib() {
+        let dir = tempfile::tempdir().unwrap();
+        let ordinary = StateSyncWorker::new(vec![SyncRoot {
+            namespace: "workspace",
+            path: dir.path().to_path_buf(),
+        }]);
+        assert_eq!(ordinary.max_file_bytes(), 5 * 1024 * 1024);
+
+        let tracker = Arc::new(CyberSyncTracker::new());
+        let cyber = StateSyncWorker::new_with_cyber(
+            vec![SyncRoot {
+                namespace: "workspace",
+                path: dir.path().to_path_buf(),
+            }],
+            Some(tracker),
+        );
+        assert_eq!(cyber.max_file_bytes(), 16 * 1024 * 1024);
     }
 }

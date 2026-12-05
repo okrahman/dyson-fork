@@ -1,12 +1,13 @@
 //! Run controls use the same authenticated dispatch path as ordinary turns.
 use super::super::{
-    responses::{Resp, bad_request, json_ok, not_found, read_json_capped, safe_store_id},
+    responses::{Resp, bad_request, json_error, json_ok, not_found, read_json_capped, safe_store_id},
     state::HttpState,
     wire::MAX_SMALL_BODY,
 };
 use crate::agent::continuation::{HumanAnswer, RunCheckpoint, RunState};
 use dyson_harness::protocol::RunId;
-use hyper::Request;
+use hyper::{Request, StatusCode};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 #[derive(serde::Deserialize)]
@@ -67,13 +68,30 @@ pub(super) async fn resume(
     req: Request<hyper::body::Incoming>,
     state: Arc<HttpState>,
     id: &str,
+    peer: Option<SocketAddr>,
 ) -> Resp {
     if !safe_store_id(id) {
         return not_found();
     }
+    let headers = req.headers().clone();
     let body: ResumeRequest = match read_json_capped(req, MAX_SMALL_BODY).await {
         Ok(body) => body,
         Err(e) => return bad_request(&e),
     };
-    super::turns::resume(state, id, body).await
+    let who = super::cyber::identify_caller(&state, peer, &headers).await;
+    if state.cyber_enabled()
+        && let Some(store) = &state.history
+        && let Ok(Some(record)) = RunCheckpoint::load(store.as_ref(), id)
+        && matches!(
+            &record.cursor.state,
+            RunState::WaitingForInput { request } if request.cyber_approval.is_some()
+        )
+        && !matches!(who, dyson_cyber::operator::Who::Operator { .. })
+    {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "only an authenticated operator may approve or decline a live-target scan",
+        );
+    }
+    super::turns::resume_with_caller(state, id, body, who).await
 }

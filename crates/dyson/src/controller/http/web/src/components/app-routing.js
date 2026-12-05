@@ -5,6 +5,7 @@
 // the ⌘1..N keyboard handler both key off this list so adding/removing
 // a view is a one-place change.
 export const VIEW_IDS = ['conv', 'mind', 'artefacts', 'activity', 'audit'];
+export const CYBER_VIEW_IDS = [...VIEW_IDS, 'cyber'];
 
 export function keyboardInsetForVisualViewport({
   editing,
@@ -51,8 +52,13 @@ export function parseHash(rawArg) {
     rawArg !== undefined
       ? rawArg
       : (typeof window !== 'undefined' && window.location.hash) || '';
-  const parts = raw.replace(/^#\/?/, '').split('/').filter(Boolean);
+  const stripped = raw.replace(/^#\/?/, '');
   const empty = { view: 'conv', conv: null, artefactId: null, toolRef: null, mindPath: null };
+  if (stripped === 'cyber' || stripped.startsWith('cyber/') || stripped.startsWith('cyber?')) {
+    const cyberPath = stripped === 'cyber' ? '' : stripped.slice('cyber'.length).replace(/^\/?/, '');
+    return { ...empty, view: 'cyber', cyberPath };
+  }
+  const parts = stripped.split('/').filter(Boolean);
   if (!parts.length) return empty;
   if (parts[0] === 'c' && parts[1]) {
     return {
@@ -86,5 +92,7 @@ export function buildHash(state) {
     return artefactId ? `#/artefacts/${encodeURIComponent(artefactId)}` : '#/artefacts';
   if (view === 'mind')
     return mindPath ? `#/mind/${encodeURIComponent(mindPath)}` : '#/mind';
+  if (view === 'cyber')
+    return state?.cyberPath ? `#/cyber/${state.cyberPath}` : '#/cyber';
   return `#/${view}`;
 }
