@@ -18,6 +18,8 @@ BASE = "master"
 REVIEW = "automation/upstream-sync-review"
 MARKER = "<!-- managed: daily-upstream-sync -->"
 SUBJECT = "Sync upstream into the fork"
+REVIEW_TITLE = "Upstream sync conflict — review proposed replacements"
+FAILURE_TITLE = "Upstream sync conflict — candidate CI failed"
 BOT = "github-actions[bot]"
 EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 SCRIPT = ".github/scripts/sync_upstream.py"
@@ -462,6 +464,24 @@ def conflict_report(git, candidate, records, github):
     return body
 
 
+def ci_failure_report(git, candidate, github):
+    base, source, target = candidate.base, candidate.source, candidate.target
+    compare = f"https://github.com/{github.repo}/compare/{base}...{target}"
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    checks = (f"[Failing checks](https://github.com/{github.repo}/actions/runs/{run_id}). "
+              if run_id else "The failing checks are in this sync workflow run. ")
+    body = (f"{MARKER}\nThe candidate merged without Git conflicts, but its CI checks failed, so this "
+            f"sync parked it on `{REVIEW}` for review and left `{BASE}` untouched.\n\n"
+            f"Fork `{base}` · upstream `{source}` · candidate `{target}`. "
+            f"[Inspect all proposed fork changes]({compare}). {checks}"
+            "Fix the failing checks on this branch or upstream, then merge this pull request with a "
+            "merge commit to retain upstream ancestry.\n\n"
+            f"What merging changes on the fork\n\n{report_patch(git, base, target, [])}")
+    if len(body.encode()) > BODY_LIMIT:
+        raise SyncError("The candidate report exceeds the GitHub PR body limit; manual review required")
+    return body
+
+
 class GitHub:
     def __init__(self, repo):
         self.repo = repo
@@ -507,8 +527,7 @@ class GitHub:
     def current(self):
         return self.find("open")
 
-    def publish(self, old_pr, body, expected):
-        title = "Upstream sync conflict — review proposed replacements"
+    def publish(self, old_pr, body, expected, title):
         if old_pr is None:
             closed = self.find("closed")
             if closed and not closed["merged_at"]:
@@ -566,7 +585,7 @@ def prepare(git, origin, upstream, prs, bundle, check_driver=None):
     return candidate
 
 
-def apply(git, origin, upstream, prs, expected, check_driver=None):
+def apply(git, origin, upstream, prs, expected, check_driver=None, ci_result=None):
     candidate, previous, records = collect_plan(git, origin, upstream, prs, check_driver)
     if candidate != expected:
         changed = [field for field in candidate._fields if getattr(candidate, field) != getattr(expected, field)]
@@ -574,16 +593,29 @@ def apply(git, origin, upstream, prs, expected, check_driver=None):
     mode, base, source, target, review = candidate
     review = review or None
     verify_refs(git, origin, upstream, candidate)
-    print(f"{mode}: fork={base} upstream={source} candidate={target}", flush=True)
-    if mode == "review":
-        body = conflict_report(git, candidate, records, prs)
+    ci = ci_result if ci_result is not None else os.environ.get("CANDIDATE_CI_RESULT", "skipped")
+    if ci not in {"success", "failure", "skipped"}:
+        raise SyncError("Candidate CI result must be success, failure or skipped, not " + ascii(ci))
+    if mode in DIRECT_MODES and ci == "skipped":
+        raise SyncError("Candidate CI did not finish; refusing to apply without its result")
+    parked = mode in DIRECT_MODES and ci == "failure"
+    print(("candidate CI failed; parked: " if parked else "") + f"{mode}: fork={base} upstream={source} "
+          f"candidate={target}", flush=True)
+    if parked or mode == "review":
+        # A fast-forward candidate is not a merge commit, so park a deterministic
+        # two-parent merge of the fork base and upstream whose tree matches upstream.
+        # Reruns recompute the same tip and check_review_tip keeps validating it.
+        tip = merge_commit(git, git.sha("rev-parse", source + "^{tree}"), base, source) \
+            if parked and mode == "fast-forward" else target
+        title = FAILURE_TITLE if parked else REVIEW_TITLE
+        body = ci_failure_report(git, candidate, prs) if parked else conflict_report(git, candidate, records, prs)
         verify_refs(git, origin, upstream, candidate)
-        if target != review:
-            git.push(origin, REVIEW, target, review)
-        if git.refs(origin) != (base, target):
+        if tip != review:
+            git.push(origin, REVIEW, tip, review)
+        if git.refs(origin) != (base, tip):
             raise SyncError("Fork or review branch moved before PR publication; rerun")
-        prs.publish(previous, body, target)
-        if git.refs(origin) != (base, target):
+        prs.publish(previous, body, tip, title)
+        if git.refs(origin) != (base, tip):
             raise SyncError("Fork or review branch moved during PR publication; rerun")
     else:
         if target != base:
@@ -645,7 +677,8 @@ def main():
                 for field, value in candidate._asdict().items():
                     print(f"{field}={value}", file=outputs)
         elif args.action == "apply":
-            apply(git, origin, source, GitHub(repo), expected_plan(), verify_driver)
+            apply(git, origin, source, GitHub(repo), expected_plan(), verify_driver,
+                  os.environ.get("CANDIDATE_CI_RESULT", "skipped"))
         else:
             _, tip, _ = fetch_inputs(git, origin, source, verify_driver)
             print(f"Verified readable upstream {BASE} at {tip}")

@@ -65,7 +65,7 @@ jobs:
       !cancelled() && github.repository == 'okrahman/dyson-fork' && github.ref == 'refs/heads/master' &&
       needs.prepare.result == 'success' &&
       (((needs.prepare.outputs.mode == 'fast-forward' || needs.prepare.outputs.mode == 'clean merge') &&
-        needs.candidate_ci.result == 'success') ||
+        (needs.candidate_ci.result == 'success' || needs.candidate_ci.result == 'failure')) ||
        ((needs.prepare.outputs.mode == 'included' || needs.prepare.outputs.mode == 'review') &&
         needs.candidate_ci.result == 'skipped'))
     runs-on: ubuntu-24.04
@@ -84,4 +84,5 @@ jobs:
           EXPECTED_SOURCE: ${{ needs.prepare.outputs.source }}
           EXPECTED_TARGET: ${{ needs.prepare.outputs.target }}
           EXPECTED_REVIEW: ${{ needs.prepare.outputs.review }}
+          CANDIDATE_CI_RESULT: ${{ needs.candidate_ci.result }}
         run: python3 -I "$RUNNER_TEMP/sync_upstream.py" apply

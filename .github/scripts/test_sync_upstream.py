@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sync_upstream import (BASE, FACTORY_PROJECT, CANDIDATE_REF, FORK, REVIEW, SCRIPT, VALIDATION_WORKFLOW, WORKFLOW, Git, GitHub,
+from sync_upstream import (BASE, FACTORY_PROJECT, FAILURE_TITLE, CANDIDATE_REF, FORK, MARKER, REVIEW, SCRIPT, VALIDATION_WORKFLOW, WORKFLOW, Git, GitHub,
                            Remote, SyncError, apply, expected_plan, main, prepare, verify_driver)
 
 
@@ -101,10 +101,10 @@ class ForkSync(unittest.TestCase):
         cmd(self.work, "push", str(dest), "HEAD:master")
         return oid
 
-    def run_sync(self):
+    def run_sync(self, ci_result="success"):
         with tempfile.TemporaryDirectory(dir=self.root) as directory:
             candidate = prepare(self.git, self.origin, self.upstream, self.prs, Path(directory) / "candidate.bundle")
-        return apply(self.git, self.origin, self.upstream, self.prs, candidate)
+        return apply(self.git, self.origin, self.upstream, self.prs, candidate, ci_result=ci_result)
 
     def refs(self):
         return self.git.refs(self.origin)
@@ -128,7 +128,7 @@ class ForkSync(unittest.TestCase):
         self.assertEqual((checkout / "remote").read_text(), "up")
         fresh = self.root / "apply"
         fresh.mkdir()
-        self.assertEqual(apply(Git(fresh), self.origin, self.upstream, self.prs, candidate), "clean merge")
+        self.assertEqual(apply(Git(fresh), self.origin, self.upstream, self.prs, candidate, ci_result="success"), "clean merge")
         self.assertEqual(self.refs(), (candidate.target, None))
 
     def test_cli_round_trip_and_read_only_upstream_probe(self):
@@ -153,7 +153,8 @@ class ForkSync(unittest.TestCase):
             prs.assert_not_called()
         self.assertEqual(self.refs(), original)
         self.assertEqual(self.api.method, [])
-        apply_env = env | {"EXPECTED_" + key.upper(): value for key, value in expected.items()}
+        expected_env = {"EXPECTED_" + key.upper(): value for key, value in expected.items()}
+        apply_env = env | {"CANDIDATE_CI_RESULT": "success"} | expected_env
         with (patch.dict(os.environ, apply_env), patch("sync_upstream.Remote", side_effect=[self.origin, self.upstream]),
               patch("sync_upstream.GitHub", return_value=self.prs), patch("sync_upstream.verify_driver") as trust,
               patch.object(sys, "argv", [SCRIPT, "apply"])):
@@ -276,6 +277,64 @@ class ForkSync(unittest.TestCase):
         self.assertEqual(self.git.sha("show", "-s", "--format=%P", tip), f"{base} {src}")
         self.assertEqual(cmd(self.fork, "show", tip + ":crates/core/src/factory/admission.rs"), b"fork")
         self.assertEqual(self.run_sync(), "included")
+
+    @patch.dict(os.environ, {"GITHUB_RUN_ID": "1234567890"})
+    def test_clean_merge_ci_failure_parks_the_candidate_on_review(self):
+        base = self.change(self.fork, {"local": "keep"})
+        source = self.change(self.up, {"remote": "up"})
+        parked = set()
+        for _ in range(2):
+            self.assertEqual(self.run_sync("failure"), "clean merge")
+            parked.add(self.refs())
+        self.assertEqual(len(parked), 1)
+        tip = parked.pop()[1]
+        self.assertEqual(self.refs(), (base, tip))
+        self.assertEqual(self.api.method, ["POST"])
+        row = self.api.row
+        self.assertEqual(row["title"], FAILURE_TITLE)
+        self.assertTrue(row["body"].startswith(MARKER))
+        for text in ("CI checks failed", "left `master` untouched", base, source, tip,
+                     "compare/" + base + "..." + tip, "actions/runs/1234567890",
+                     "merge commit to retain upstream ancestry"):
+            self.assertIn(text, row["body"])
+        self.assertEqual(self.run_sync("success"), "clean merge")
+        self.assertEqual(self.refs(), (tip, tip))
+        self.assertEqual(self.api.method, ["POST", "PATCH"])
+        self.assertIsNone(self.api.row)
+
+    def test_fast_forward_ci_failure_parks_a_deterministic_merge_commit(self):
+        base = self.refs()[0]
+        source = self.change(self.up, {"public": "up"})
+        parked = set()
+        for _ in range(2):
+            self.assertEqual(self.run_sync("failure"), "fast-forward")
+            parked.add(self.refs()[1])
+        self.assertEqual(len(parked), 1)
+        tip = parked.pop()
+        self.assertEqual(self.refs(), (base, tip))
+        self.assertEqual(self.git.sha("show", "-s", "--format=%P", tip), f"{base} {source}")
+        self.assertEqual(self.git.sha("rev-parse", tip + "^{tree}"), self.git.sha("rev-parse", source + "^{tree}"))
+        self.assertEqual(self.api.row["title"], FAILURE_TITLE)
+        self.assertEqual(self.api.method, ["POST"])
+        self.assertEqual(self.run_sync("success"), "fast-forward")
+        self.assertEqual(self.refs(), (source, tip))
+        self.assertEqual(self.api.method, ["POST", "PATCH"])
+        self.assertIsNone(self.api.row)
+
+    def test_direct_modes_refuse_publication_without_a_finished_candidate_ci(self):
+        base = self.change(self.fork, {"local": "keep"})
+        source = self.change(self.up, {"remote": "up"})
+        os.environ.pop("CANDIDATE_CI_RESULT", None)
+        candidate = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle")
+        with self.assertRaisesRegex(SyncError, "did not finish"):
+            apply(self.git, self.origin, self.upstream, self.prs, candidate)
+        with self.assertRaisesRegex(SyncError, "did not finish"):
+            apply(self.git, self.origin, self.upstream, self.prs, candidate, ci_result="skipped")
+        with (patch.dict(os.environ, {"CANDIDATE_CI_RESULT": "cancelled"}),
+              self.assertRaisesRegex(SyncError, "Candidate CI result must be")):
+            apply(self.git, self.origin, self.upstream, self.prs, candidate)
+        self.assertEqual(self.refs(), (base, None))
+        self.assertEqual(self.api.method, [])
 
     def test_conflict_binary_unusual_path_and_independent_hunk(self):
         weird = 'tab\t"newline\n`code`'
