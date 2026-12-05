@@ -337,6 +337,9 @@ pub(super) async fn dispatch_api(
         (&Method::GET, ["terminals", id, "socket"]) => terminal_socket(req, &cyber, id),
 
         // ─── conversation <-> investigation binding ───────────────────
+        (&Method::GET, ["conversations", id, "investigation"]) => {
+            conversation_investigation(&state, &cyber, &who, id)
+        }
         (&Method::POST, ["conversations", id, "investigation"]) => {
             bind_conversation_investigation(req, &state, &cyber, &who, id).await
         }
@@ -704,6 +707,30 @@ async fn bridge_terminal(
 // ===========================================================================
 // Conversation <-> Investigation binding (operator only)
 // ===========================================================================
+
+/// The investigation this operator bound to a conversation, or `null`.
+/// Another user's binding reads as unbound, as it does when a turn starts.
+fn conversation_investigation(
+    state: &HttpState,
+    cyber: &CyberRuntime,
+    who: &Who,
+    chat_id: &str,
+) -> Resp {
+    if !safe_store_id(chat_id) {
+        return not_found();
+    }
+    let Who::Operator { user_id } = who else {
+        return not_found();
+    };
+    let investigation = cyber
+        .chat_binding(chat_id, state.history.as_deref())
+        .filter(|binding| &binding.user_id == user_id)
+        .map(|binding| binding.investigation);
+    json_ok(&json!({
+        "conversation_id": chat_id,
+        "investigation": investigation,
+    }))
+}
 
 async fn bind_conversation_investigation(
     req: Request<hyper::body::Incoming>,

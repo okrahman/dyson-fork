@@ -97,6 +97,32 @@ export class DysonClient {
     return this._fetch(url, { ...(init || {}), headers });
   }
 
+  cyberFetch(url, init) {
+    return this._authedFetch(url, init);
+  }
+
+  async conversationInvestigation(chatId) {
+    const r = await this._authedFetch(`/api/cyber/conversations/${encodeURIComponent(chatId)}/investigation`);
+    if (!r.ok) return '';
+    const parsed = await r.json().catch(() => null);
+    return typeof parsed?.investigation === 'string' ? parsed.investigation : '';
+  }
+
+  async bindConversationInvestigation(chatId, investigation) {
+    const r = await this._authedFetch(`/api/cyber/conversations/${encodeURIComponent(chatId)}/investigation`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ investigation }),
+    });
+    const isJson = (r.headers.get('Content-Type') || '').includes('application/json');
+    const parsed = isJson ? await r.json().catch(() => null) : null;
+    if (!r.ok) {
+      const msg = (typeof parsed?.error === 'string' ? parsed.error : parsed?.error?.message) || `Request failed (${r.status})`;
+      throw Object.assign(new Error(msg), { status: r.status, body: parsed });
+    }
+    return parsed;
+  }
+
   async _json(url, init) {
     const r = await this._authedFetch(url, init);
     if (!r.ok) throw new Error(`${(init && init.method) || 'GET'} ${url}: ${r.status}`);
@@ -385,6 +411,7 @@ export class DysonClient {
         body.model = options.model.model;
       }
       if (options?.queueMode) body.queue_mode = options.queueMode;
+      if (options?.investigation) body.investigation = options.investigation;
       return JSON.stringify(body);
     };
 
