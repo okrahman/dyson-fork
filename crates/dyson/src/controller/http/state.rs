@@ -605,6 +605,13 @@ pub struct HttpState {
     /// refused while true so no fresh transcript write lands after the
     /// capture moment and disappears during the swap.
     pub(crate) quiesced: std::sync::atomic::AtomicBool,
+    /// Immutable boot-time cyber mode flag (`SWARM_CYBER=1` / `settings.cyber.enabled`).
+    /// Used by `/api/admin/configure` to refuse any mismatched `cyber` push, and
+    /// by provider-auth / model-switch / tool gates.
+    pub(crate) boot_cyber: bool,
+    /// Dyson Cyber runtime subsystems (runs, ledger, terminals, peer guard,
+    /// launcher files, forwarder upstream). `None` whenever cyber mode is off.
+    pub(crate) cyber: Option<Arc<crate::cyber::CyberRuntime>>,
 }
 
 /// Live-ticket ceiling; the oldest are evicted past it.
@@ -770,6 +777,7 @@ impl HttpState {
         }
 
         let activity = Arc::new(crate::controller::ActivityRegistry::new(data_dir.clone()));
+        let boot_cyber = settings.cyber.enabled;
 
         Self {
             settings: std::sync::RwLock::new(settings),
@@ -802,7 +810,19 @@ impl HttpState {
             // and proxy_token.
             export: Arc::new(std::sync::Mutex::new(None)),
             quiesced: std::sync::atomic::AtomicBool::new(false),
+            boot_cyber,
+            cyber: None,
         }
+    }
+
+    pub(crate) fn with_cyber(mut self, cyber: Arc<crate::cyber::CyberRuntime>) -> Self {
+        self.boot_cyber = true;
+        self.cyber = Some(cyber);
+        self
+    }
+
+    pub(crate) fn cyber_enabled(&self) -> bool {
+        self.boot_cyber || self.cyber.is_some()
     }
 
     pub(crate) fn is_quiesced(&self) -> bool {

@@ -74,7 +74,14 @@ const MAX_REDIRECTS: usize = 4;
 /// second call is a no-op.
 pub fn ensure_crypto_provider() {
     // install_default returns Err if already installed — that's fine.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crypto_provider().install_default();
+}
+
+/// The process-wide rustls provider: aws-lc-rs, whose key-exchange groups
+/// start with the X25519MLKEM768 post-quantum hybrid (the `prefer-post-quantum`
+/// rustls feature).  ring has no ML-KEM, so it must not come back here.
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 /// Redirect policy that refuses hops into internal address space.
@@ -469,5 +476,15 @@ mod tests {
         let url = reqwest::Url::parse("http://internal.example.test/metadata").unwrap();
         let err = redirect_url_is_safe_for_untrusted_fetch(&url).expect_err("hostname redirect");
         assert!(err.contains("redirect to hostname"));
+    }
+
+    /// Outbound and inbound TLS offer the post-quantum hybrid first.  Fails
+    /// if the provider goes back to ring or `prefer-post-quantum` is dropped
+    /// from the rustls features: either way a classical group is negotiated.
+    #[test]
+    fn crypto_provider_prefers_the_post_quantum_group() {
+        let provider = crypto_provider();
+        let first = provider.kx_groups.first().expect("a key-exchange group");
+        assert_eq!(first.name(), rustls::NamedGroup::X25519MLKEM768);
     }
 }

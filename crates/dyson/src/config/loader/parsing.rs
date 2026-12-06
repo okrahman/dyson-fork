@@ -1,8 +1,8 @@
 //! Convert deserialized configuration into runtime settings.
 use crate::config::{
     ActiveProvider, BuiltinSkillConfig, CedarConfig, CedarMode, CompactionConfig, ControllerConfig,
-    LocalSkillConfig, McpAuthConfig, McpConfig, McpTransportConfig, ProviderConfig, SandboxConfig,
-    Settings, SkillConfig, SubagentAgentConfig, SubagentSkillConfig,
+    CyberConfig, LocalSkillConfig, McpAuthConfig, McpConfig, McpTransportConfig, ProviderConfig,
+    SandboxConfig, Settings, SkillConfig, SubagentAgentConfig, SubagentSkillConfig,
 };
 use crate::secret::SecretRegistry;
 
@@ -28,8 +28,58 @@ pub(super) fn build_settings(json_root: Option<JsonRoot>, secrets: &SecretRegist
     parse_voice(root.voice, &mut settings);
     parse_web_search(root.web_search, secrets, &mut settings);
     parse_controllers(root.controllers, secrets, &mut settings);
+    parse_cyber(root.cyber, &mut settings);
 
     settings
+}
+
+/// Parse the `"cyber"` block and strip capabilities that are forbidden in
+/// cyber mode (subscription providers, image generation, Telegram controller,
+/// local skills, local stdio MCP servers, web search).
+pub(super) fn parse_cyber(cyber: Option<JsonCyber>, settings: &mut Settings) {
+    let Some(jc) = cyber else {
+        return;
+    };
+    settings.cyber = CyberConfig {
+        enabled: jc.enabled,
+        runs_dir: jc.runs_dir,
+        ledger_dir: jc.ledger_dir,
+        ledger_state_dir: jc.ledger_state_dir,
+        ledger_socket: jc.ledger_socket,
+        ledger_cap_dir: jc.ledger_cap_dir,
+        launcher_env_path: jc.launcher_env_path,
+        mcp_config_path: jc.mcp_config_path,
+        identity_forward_bind: jc.identity_forward_bind,
+        launchers_dir: jc.launchers_dir,
+        peer_routes_path: jc.peer_routes_path,
+        instance_id: jc.instance_id,
+    };
+    if settings.cyber.enabled {
+        enforce_cyber_settings(settings);
+    }
+}
+
+/// Remove every provider, controller, and local-execution skill that is
+/// forbidden in cyber mode so neither a config file nor a config push can
+/// re-enable them.
+pub fn enforce_cyber_settings(settings: &mut Settings) {
+    settings.providers.retain(|name, cfg| {
+        !matches!(
+            cfg.provider_type,
+            crate::config::LlmProvider::Codex | crate::config::LlmProvider::ClaudeCode
+        ) && name != "openrouter-image"
+    });
+    settings.agent.image_generation_provider = None;
+    settings.agent.image_generation_model = None;
+    settings.web_search = None;
+    settings
+        .controllers
+        .retain(|c| c.controller_type != "telegram");
+    settings.skills.retain(|skill| match skill {
+        SkillConfig::Local(_) => false,
+        SkillConfig::Mcp(mcp) => matches!(mcp.transport, McpTransportConfig::Http { .. }),
+        SkillConfig::Builtin(_) | SkillConfig::Subagent(_) => true,
+    });
 }
 
 /// Parse named provider configurations into settings.

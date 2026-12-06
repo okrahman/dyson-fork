@@ -198,10 +198,16 @@ impl Tool for AttackSurfaceAnalyzerTool {
         let include_glob = input["include"].as_str().map(String::from);
 
         let working_dir_canon = crate::tool::canonical_or_self(&ctx.working_dir);
+        let cyber_ws = ctx.cyber_workspace.clone();
 
         // CPU-bound: walk + parse + scan.
         let results = tokio::task::spawn_blocking(move || {
-            scan_attack_surface(&search_dir, &working_dir_canon, include_glob.as_deref())
+            scan_attack_surface(
+                &search_dir,
+                &working_dir_canon,
+                include_glob.as_deref(),
+                cyber_ws.as_deref(),
+            )
         })
         .await
         .map_err(|e| {
@@ -221,6 +227,7 @@ fn scan_attack_surface(
     search_dir: &std::path::Path,
     working_dir_canon: &std::path::Path,
     include_glob: Option<&str>,
+    cyber_ws: Option<&std::path::Path>,
 ) -> String {
     let mut categories: Vec<(&str, Vec<String>)> = SURFACE_PATTERNS
         .iter()
@@ -242,6 +249,12 @@ fn scan_attack_surface(
         let path = entry.path();
         if !path.is_file() {
             continue;
+        }
+        if let Some(ws) = cyber_ws {
+            let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            if crate::cyber::validate_cyber_read_path(ws, &canon).is_err() {
+                continue;
+            }
         }
 
         let parsed = match dyson_ast::try_parse_file(path, working_dir_canon, false) {

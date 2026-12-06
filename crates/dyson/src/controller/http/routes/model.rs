@@ -11,7 +11,7 @@ use std::sync::Arc;
 use hyper::Request;
 
 use super::super::responses::{
-    Resp, bad_request, json_ok, not_found, read_json_capped, service_unavailable,
+    Resp, bad_request, json_error, json_ok, not_found, read_json_capped, service_unavailable,
 };
 use super::super::state::{ChatHandle, HttpState, RuntimeModelSelection};
 use super::super::wire::{MAX_SMALL_BODY, ModelSwitchBody};
@@ -21,6 +21,12 @@ pub(super) async fn post(req: Request<hyper::body::Incoming>, state: Arc<HttpSta
         Ok(b) => b,
         Err(e) => return bad_request(&e),
     };
+    if state.cyber_enabled() && body.provider != "openrouter" {
+        return json_error(
+            hyper::StatusCode::FORBIDDEN,
+            "switching to a non-Swarm provider is disabled in cyber mode",
+        );
+    }
     let snapshot = state.settings_snapshot();
     let provider_cfg = match snapshot.providers.get(&body.provider) {
         Some(c) => c,

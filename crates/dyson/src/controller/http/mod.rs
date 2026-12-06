@@ -43,7 +43,7 @@ use crate::util::resolve_tilde;
 use dyson_core::error::DysonError;
 use dyson_persistence::ChatHistory;
 
-use super::{AgentMode, ClientRegistry, Controller, Output, build_agent};
+use super::{AgentMode, ClientRegistry, Controller, Output, build_agent_with_cyber};
 
 mod artefact_access;
 mod artifact_export;
@@ -379,7 +379,19 @@ impl Controller for HttpController {
         // The web UI can answer MCP `elicitation/create` prompts, so let
         // connected MCP servers advertise + use the elicitation capability.
         crate::skill::mcp::elicitation::enable_ui();
-        let state = Arc::new(HttpState::new(
+        let cyber = if settings.cyber.enabled {
+            Some(
+                crate::cyber::CyberRuntime::start(
+                    settings,
+                    Some(crate::swarm_state_sync::cyber_mirror_source()),
+                    None,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let mut http_state = HttpState::new(
             settings.clone(),
             Arc::clone(registry),
             history.clone(),
@@ -390,7 +402,11 @@ impl Controller for HttpController {
             loopback_only_host_check,
             allowed_identity,
             tls_enabled,
-        ));
+        );
+        if let Some(cyber) = cyber {
+            http_state = http_state.with_cyber(cyber);
+        }
+        let state = Arc::new(http_state);
 
         // Expose the artefact store across controllers so a file sent
         // through Telegram's `send_file` lands in the web UI's
@@ -609,6 +625,15 @@ async fn serve_loop(
     listener: TcpListener,
     tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
 ) -> dyson_core::error::Result<()> {
+    serve_loop_with_peer_override(state, listener, tls_acceptor, None).await
+}
+
+async fn serve_loop_with_peer_override(
+    state: Arc<HttpState>,
+    listener: TcpListener,
+    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    peer_override: Option<std::net::SocketAddr>,
+) -> dyson_core::error::Result<()> {
     // Cap simultaneous in-flight connections so a misbehaving client
     // (or a runaway test) can't exhaust file descriptors / RAM.  1024
     // is generous for a single-operator deployment but small enough
@@ -623,7 +648,7 @@ async fn serve_loop(
             Ok(p) => p,
             Err(_) => return Ok(()), // Semaphore closed → controller shutting down.
         };
-        let (stream, _addr) = match listener.accept().await {
+        let (stream, accepted_addr) = match listener.accept().await {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(error = %e, "http accept error");
@@ -631,6 +656,19 @@ async fn serve_loop(
                 continue;
             }
         };
+        let peer_addr = peer_override.unwrap_or(accepted_addr);
+        // Cyber peer guard: drop TCP connections originating on a container
+        // bridge interface (docker0 / br-* / cni* / veth*) immediately before
+        // parsing any HTTP bytes.
+        if let Some(ref cyber) = state.cyber
+            && let Some(iface) =
+                dyson_cyber::peers::container_peer(cyber.peer_classifier.routes_path(), peer_addr.ip())
+        {
+            tracing::warn!(peer = %peer_addr, iface, "cyber peer guard: dropped container-bridge connection");
+            drop(stream);
+            drop(permit);
+            continue;
+        }
         let state = Arc::clone(&state);
         let tls_acceptor = tls_acceptor.clone();
         tokio::spawn(async move {
@@ -641,7 +679,11 @@ async fn serve_loop(
             let svc_state = Arc::clone(&state);
             let svc = service_fn(move |req| {
                 let state = Arc::clone(&svc_state);
-                async move { Ok::<_, Infallible>(routes::dispatch(req, state).await) }
+                async move {
+                    Ok::<_, Infallible>(
+                        routes::dispatch_with_peer(req, state, Some(peer_addr)).await,
+                    )
+                }
             });
             match tls_acceptor {
                 Some(acceptor) => {
@@ -653,13 +695,21 @@ async fn serve_loop(
                         }
                     };
                     let io = TokioIo::new(tls_stream);
-                    if let Err(e) = http1::Builder::new().serve_connection(io, svc).await {
+                    if let Err(e) = http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .with_upgrades()
+                        .await
+                    {
                         tracing::debug!(error = %e, "http connection ended");
                     }
                 }
                 None => {
                     let io = TokioIo::new(stream);
-                    if let Err(e) = http1::Builder::new().serve_connection(io, svc).await {
+                    if let Err(e) = http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .with_upgrades()
+                        .await
+                    {
                         tracing::debug!(error = %e, "http connection ended");
                     }
                 }

@@ -197,7 +197,7 @@ pub(crate) fn gzip_bytes(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
 /// because `text/event-stream` isn't in the compressible set — their
 /// streaming body would otherwise be buffered forever.
 pub(crate) async fn maybe_gzip(resp: Resp, accepts_gzip: bool) -> Resp {
-    if !accepts_gzip {
+    if !accepts_gzip || resp.status() == StatusCode::SWITCHING_PROTOCOLS {
         return resp;
     }
     let is_compressible = resp
@@ -323,6 +323,23 @@ pub(crate) fn not_found() -> Resp {
         .unwrap()
 }
 
+/// Serve untrusted tool/run output or report files strictly as plain text,
+/// never as HTML or executable content, with `nosniff`, `no-store`, and a
+/// sandboxed `default-src 'none'` CSP.
+pub(crate) fn plain_text_untrusted(bytes: Vec<u8>) -> Resp {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Cache-Control", "no-store")
+        .header(
+            "Content-Security-Policy",
+            "default-src 'none'; frame-ancestors 'none'; sandbox",
+        )
+        .body(boxed(Bytes::from(bytes)))
+        .expect("plain_text_untrusted headers are valid")
+}
+
 /// Stamp baseline security headers on every response.  Called once
 /// after dispatch so every route (API, static, SSE) gets the same
 /// floor — nosniff, no Referer leak, never embeddable in a frame, and
@@ -333,8 +350,26 @@ pub(crate) fn not_found() -> Resp {
 /// which would otherwise need a nonce per build. Pre-existing values
 /// for any of these headers pass through, so per-route customisation
 /// can override later if needed.
+const BASE_CSP: &str = "default-src 'self'; script-src 'self' \
+    'sha256-vDONLTi2/Q+mrmF7jzel1kBuvBvOtnQ/pIMcYtaI8tg='; \
+    style-src 'self' 'unsafe-inline'; \
+    img-src 'self' data: blob:; connect-src 'self'; \
+    frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
+#[allow(dead_code)]
 pub(crate) fn apply_security_headers(resp: &mut Resp) {
+    apply_security_headers_for_request(resp, &hyper::HeaderMap::new(), false);
+}
+
+pub(crate) fn apply_security_headers_for_request(
+    resp: &mut Resp,
+    req_headers: &hyper::HeaderMap,
+    cyber_enabled: bool,
+) {
     use hyper::header::HeaderValue;
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return;
+    }
     let h = resp.headers_mut();
     if !h.contains_key("X-Content-Type-Options") {
         h.insert(
@@ -349,16 +384,16 @@ pub(crate) fn apply_security_headers(resp: &mut Resp) {
         h.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
     }
     if !h.contains_key("Content-Security-Policy") {
-        h.insert(
-            "Content-Security-Policy",
-            HeaderValue::from_static(
-                "default-src 'self'; script-src 'self' \
-                 'sha256-vDONLTi2/Q+mrmF7jzel1kBuvBvOtnQ/pIMcYtaI8tg='; \
-                 style-src 'self' 'unsafe-inline'; \
-                 img-src 'self' data: blob:; connect-src 'self'; \
-                 frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
-            ),
-        );
+        let csp = if cyber_enabled {
+            match dyson_cyber::csp::companion_frame_src(req_headers) {
+                Some(frame_src) => HeaderValue::from_str(&format!("{BASE_CSP}; {frame_src}"))
+                    .unwrap_or_else(|_| HeaderValue::from_static(BASE_CSP)),
+                None => HeaderValue::from_static(BASE_CSP),
+            }
+        } else {
+            HeaderValue::from_static(BASE_CSP)
+        };
+        h.insert("Content-Security-Policy", csp);
     }
 }
 

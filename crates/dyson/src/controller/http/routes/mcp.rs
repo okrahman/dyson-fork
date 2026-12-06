@@ -28,16 +28,28 @@ use crate::skill::Skill;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) async fn list_servers(state: &HttpState) -> Resp {
-    let settings = state
+    let mut settings = state
         .config_path()
         .and_then(|path| crate::config::loader::load_settings(Some(path)).ok())
         .unwrap_or_else(|| state.settings_snapshot());
+    if state.cyber_enabled() {
+        settings.cyber.enabled = true;
+        crate::config::loader::enforce_cyber_settings(&mut settings);
+    }
 
     let configs: Vec<_> = settings
         .skills
         .iter()
         .filter_map(|s| match s {
-            SkillConfig::Mcp(cfg) => Some((**cfg).clone()),
+            SkillConfig::Mcp(cfg) => {
+                if state.cyber_enabled()
+                    && matches!(cfg.transport, crate::config::McpTransportConfig::Stdio { .. })
+                {
+                    None
+                } else {
+                    Some((**cfg).clone())
+                }
+            }
             _ => None,
         })
         .collect();

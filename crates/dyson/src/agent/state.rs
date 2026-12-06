@@ -198,6 +198,20 @@ impl ToolRegistry {
     pub(super) const fn disable(&mut self) {
         self.disabled = true;
     }
+
+    /// Filter registered tools in place, keeping only tools whose advertised
+    /// name satisfies `allowed`. Recomputes `cached_tokens`.
+    pub(super) fn retain_allowed(&mut self, mut allowed: impl FnMut(&str) -> bool) {
+        self.tools.retain(|name, _| allowed(name));
+        self.tool_to_skill
+            .retain(|name, _| self.tools.contains_key(name));
+        self.definitions.retain(|def| self.tools.contains_key(&def.name));
+        self.cached_tokens = self
+            .definitions
+            .iter()
+            .map(|t| estimate_tool_def_tokens(&t.name, &t.description, &t.input_schema))
+            .sum();
+    }
 }
 
 /// Running cache for `estimate_context_tokens`: messages are immutable
