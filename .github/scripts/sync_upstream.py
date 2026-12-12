@@ -600,7 +600,8 @@ class GitHub:
             self.managed(current, tip)
         if observed is not None:
             self.managed(observed, tip)
-        if (observed is None) != (current is None) or (current and current["number"] != observed["number"]):
+        # A list response can lag a maintainer edit even at the same head SHA.
+        if ReviewState(observed, None, None).pin() != ReviewState(current, None, None).pin():
             raise SyncError("Review pull request changed while planning; rerun")
         return current
 

@@ -386,6 +386,65 @@ class ForkSync(unittest.TestCase):
         self.assertNotEqual(self.refs()[1], before[1])
         self.assertEqual(self.refs()[0], before[0])
 
+    def test_conflicting_same_number_reads_preserve_maintainer_edits(self):
+        self.change(self.up, {"new": "first"})
+        self.run_sync("failure")
+        self.api.method.clear()
+        self.change(self.up, {"new": "second"})
+        old = self.api.row.copy()
+        push = self.git.push
+
+        def edit(*args):
+            push(*args)
+            self.api.row["body"] += "\nKeep this note"
+
+        def read(endpoint, payload=None, method="GET"):
+            rows = self.api.api(endpoint, payload, method)
+            query = parse_qs(urlsplit(endpoint).query)
+            if method == "GET" and rows and "head" in query and "base" not in query:
+                return [rows[0] | {"body": old["body"]}]
+            return rows
+
+        with (patch.object(self.git, "push", side_effect=edit) as pushed,
+              patch.object(self.prs, "api", side_effect=read),
+              self.assertRaisesRegex(SyncError, "changed while planning")):
+            self.run_sync("failure")
+        pushed.assert_called_once()
+        self.assertEqual(self.api.method, [])
+        self.assertEqual(self.api.row["body"], old["body"] + "\nKeep this note")
+
+    def test_read_failure_after_reopen_and_push_retries_only_report(self):
+        self.change(self.up, {"new": "first"})
+        self.run_sync("failure")
+        self.prs.close(self.api.row)
+        before = self.refs()
+        self.api.method.clear()
+        source = self.change(self.up, {"new": "second"})
+
+        def interrupt(endpoint, payload=None, method="GET"):
+            if method == "GET" and self.refs() != before:
+                raise SyncError("read interrupted")
+            if method == "PATCH":
+                self.assertEqual(self.refs(), before)
+                self.assertEqual(payload, {"state": "open"})
+            return self.api.api(endpoint, payload, method)
+
+        with (patch.object(self.prs, "api", side_effect=interrupt),
+              self.assertRaisesRegex(SyncError, "read interrupted")):
+            self.run_sync("failure")
+        parked = self.refs()
+        self.assertNotEqual(parked[1], before[1])
+        self.assertEqual(self.api.method, ["PATCH"])
+        self.assertEqual(self.api.row["number"], 1)
+        self.assertNotIn(source, self.api.row["body"])
+        with patch.object(self.git, "push", wraps=self.git.push) as pushed:
+            self.run_sync("failure")
+            pushed.assert_not_called()
+        self.assertEqual(self.refs(), parked)
+        self.assertEqual(self.api.method, ["PATCH", "PATCH"])
+        self.assertEqual(self.api.row["number"], 1)
+        self.assertIn(source, self.api.row["body"])
+
     def test_reopen_identity_drift_blocks_branch_change(self):
         self.change(self.up, {"new": "first"})
         self.run_sync("failure")
