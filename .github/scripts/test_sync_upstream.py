@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from sync_upstream import (BASE, FACTORY_PROJECT, FAILURE_TITLE, CANDIDATE_REF, FORK, MARKER, REVIEW, SCRIPT, VALIDATION_WORKFLOW, WORKFLOW, Git, GitHub,
                            Remote, SyncError, apply, expected_plan, main, prepare, verify_driver)
@@ -24,6 +25,7 @@ class Pulls:
         self.next_number = 1
         self.url = "https://example.invalid/review"
         self.method = []
+        self.other = []
 
     def current(self):
         if self.row:
@@ -33,9 +35,16 @@ class Pulls:
     # Exercise the production find/update/create/verify logic with an in-memory HTTP transport.
     def api(self, endpoint, payload=None, method="GET"):
         if method == "GET":
-            if "state=closed" in endpoint:
-                return [self.closed] if self.closed else []
-            return [self.current()] if self.row else []
+            query = parse_qs(urlsplit(endpoint).query)
+            rows = ([self.closed] if self.closed else []) + self.other \
+                if query.get("state") == ["closed"] else ([self.current()] if self.row else []) + self.other
+            if "head" in query:
+                owner, ref = query["head"][0].split(":", 1)
+                rows = [row for row in rows if row["head"]["ref"] == ref
+                        and row["head"]["repo"]["full_name"].split("/", 1)[0] == owner]
+            if "base" in query:
+                rows = [row for row in rows if row["base"]["ref"] == query["base"][0]]
+            return rows
         self.method.append(method)
         if method == "POST":
             assert self.row is None
@@ -108,6 +117,110 @@ class ForkSync(unittest.TestCase):
 
     def refs(self):
         return self.git.refs(self.origin)
+
+    def pull(self, tip, *, base=BASE, body=MARKER + "\nfixture", merged_at=None,
+             merge_commit_sha=None, repo=None, number=99):
+        repo = repo or self.prs.repo
+        return {"number": number, "merged_at": merged_at, "merge_commit_sha": merge_commit_sha,
+                "html_url": "https://example.invalid/review", "title": "fixture", "body": body,
+                "head": {"sha": tip, "ref": REVIEW, "repo": {"full_name": repo}},
+                "base": {"ref": base, "repo": {"full_name": self.prs.repo}}}
+
+    def merged_manual_review(self, *, squash=False):
+        cmd(self.work, "switch", "-c", "manual-review", BASE)
+        self.put("manual-repair", "reviewed repair\n")
+        tip = self.commit("manual repair")
+        cmd(self.work, "push", str(self.fork), f"HEAD:refs/heads/{REVIEW}")
+        cmd(self.work, "switch", BASE)
+        if squash:
+            cmd(self.work, "merge", "--squash", "manual-review")
+            base = self.commit("squashed manual repair")
+        else:
+            cmd(self.work, "merge", "--no-ff", "-m", "merge reviewed repair", "manual-review")
+            base = cmd(self.work, "rev-parse", "HEAD").decode().strip()
+        cmd(self.work, "push", str(self.fork), "HEAD:master")
+        self.api.closed = self.pull(tip, merged_at="2026-12-06T00:00:00Z", merge_commit_sha=base)
+        return base, tip
+
+    def test_merged_inactive_manual_tip_is_retained_across_success_and_repeat(self):
+        base, review = self.merged_manual_review()
+        self.change(self.up, {"upstream-after-review": "new\n"})
+        candidate = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle")
+        self.assertEqual((candidate.base, candidate.review), (base, review))
+        self.assertEqual(apply(self.git, self.origin, self.upstream, self.prs, candidate,
+                               ci_result="success"), "clean merge")
+        self.assertEqual(self.refs(), (candidate.target, review))
+        self.assertEqual(self.run_sync(), "included")
+        self.assertEqual(self.refs(), (candidate.target, review))
+        self.assertEqual(self.api.method, [])
+
+    def test_merged_inactive_tip_can_be_replaced_by_failed_candidate_without_deletion(self):
+        base, review = self.merged_manual_review()
+        source = self.change(self.up, {"upstream-after-review": "new\n"})
+        self.assertEqual(self.run_sync("failure"), "clean merge")
+        default, parked = self.refs()
+        self.assertEqual(default, base)
+        self.assertNotEqual(parked, review)
+        self.assertEqual(self.git.sha("show", "-s", "--format=%P", parked), f"{base} {source}")
+        self.assertEqual(self.api.method, ["POST"])
+
+    def test_active_manual_review_changes_refuse_without_writes(self):
+        base = self.refs()[0]
+        cmd(self.work, "switch", "-c", "active-manual", BASE)
+        self.put("manual", "active edit\n")
+        tip = self.commit("active manual edit")
+        cmd(self.work, "push", str(self.fork), f"HEAD:refs/heads/{REVIEW}")
+        self.api.row = self.pull(tip)
+        self.change(self.up, {"upstream": "new\n"})
+        with self.assertRaisesRegex(SyncError, "active review branch contains manual changes"):
+            prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle")
+        self.assertEqual(self.refs(), (base, tip))
+        self.assertEqual(self.api.method, [])
+
+    def test_active_pr_with_missing_review_branch_refuses_without_writes(self):
+        base = self.refs()[0]
+        self.api.row = self.pull("f" * 40)
+        with self.assertRaisesRegex(SyncError, "review branch is missing"):
+            prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle")
+        self.assertEqual(self.refs(), (base, None))
+        self.assertEqual(self.api.method, [])
+
+    def test_inactive_unmerged_tip_refuses_without_writes(self):
+        base, tip = self.merged_manual_review()
+        self.api.closed["merged_at"] = None
+        self.change(self.up, {"upstream": "new\n"})
+        with self.assertRaisesRegex(SyncError, "not merged"):
+            prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle")
+        self.assertEqual(self.refs(), (base, tip))
+        self.assertEqual(self.api.method, [])
+
+    def test_squash_only_tip_refuses_without_writes(self):
+        base, tip = self.merged_manual_review(squash=True)
+        self.change(self.up, {"upstream": "new\n"})
+        with self.assertRaisesRegex(SyncError, "neither a generated candidate nor merged"):
+            prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle")
+        self.assertEqual(self.refs(), (base, tip))
+        self.assertEqual(self.api.method, [])
+
+    def test_merged_tip_with_wrong_pr_ownership_refuses_without_writes(self):
+        base, tip = self.merged_manual_review()
+        self.api.closed["body"] = "maintainer pull request"
+        self.change(self.up, {"upstream": "new\n"})
+        with self.assertRaisesRegex(SyncError, "unmanaged"):
+            prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle")
+        self.assertEqual(self.refs(), (base, tip))
+        self.assertEqual(self.api.method, [])
+
+    def test_new_active_pr_using_review_as_base_invalidates_prepared_plan(self):
+        self.change(self.up, {"upstream": "new\n"})
+        candidate = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle")
+        self.api.other.append({"number": 77, "body": "manual", "head": {
+            "sha": "f" * 40, "ref": "manual", "repo": {"full_name": self.prs.repo}},
+            "base": {"ref": REVIEW, "repo": {"full_name": self.prs.repo}}})
+        with self.assertRaisesRegex(SyncError, "base of an active pull request"):
+            apply(self.git, self.origin, self.upstream, self.prs, candidate, ci_result="success")
+        self.assertEqual(self.refs(), (candidate.base, None))
+        self.assertEqual(self.api.method, [])
 
     def test_prepare_bundles_the_exact_candidate_without_publishing(self):
         base = self.change(self.fork, {"local": "keep"})

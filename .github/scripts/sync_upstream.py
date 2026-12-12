@@ -509,6 +509,69 @@ class GitHub:
     def related_pulls(self, oid):
         return self.metadata("/commits/" + oid + "/pulls?per_page=100") or []
 
+    def matching(self, state, **filters):
+        query = {"state": state, "sort": "updated", "direction": "desc", "per_page": 100}
+        query.update(filters)
+        rows = self.api("?" + urlencode(query))
+        if not isinstance(rows, list):
+            raise SyncError("GitHub returned an invalid pull request list; inspect before retrying")
+        return rows
+
+    def managed(self, pr, tip):
+        try:
+            valid = (pr["head"]["repo"]["full_name"] == self.repo
+                     and pr["head"]["ref"] == REVIEW and pr["head"]["sha"] == tip
+                     and pr["base"]["repo"]["full_name"] == self.repo
+                     and pr["base"]["ref"] == BASE
+                     and (pr["body"] or "").startswith(MARKER + "\n"))
+        except (KeyError, TypeError):
+            valid = False
+        if not valid:
+            raise SyncError("A pull request using the review branch is unmanaged; inspect before retrying")
+
+    def review_state(self, git, base, tip):
+        owner = self.repo.split("/", 1)[0]
+        active_head = self.matching("open", head=f"{owner}:{REVIEW}")
+        active_base = self.matching("open", base=REVIEW)
+        if active_base:
+            raise SyncError("The review branch is the base of an active pull request; resolve it before retrying")
+        if len(active_head) > 1:
+            raise SyncError("More than one active pull request uses the review branch; inspect before retrying")
+        if not tip:
+            if active_head:
+                raise SyncError("The review branch is missing while its pull request is active; inspect before retrying")
+            return None
+        if active_head:
+            current = active_head[0]
+            self.managed(current, tip)
+            try:
+                check_review_tip(git, tip)
+            except SyncError as exc:
+                raise SyncError("The active review branch contains manual changes; finish or revert them before retrying") from exc
+            return current
+        try:
+            check_review_tip(git, tip)
+            return None
+        except SyncError as unmanaged:
+            if not git.ancestor(tip, base):
+                raise SyncError("The inactive review branch is neither a generated candidate nor merged into the pinned base; inspect before retrying") from unmanaged
+        closed = self.matching("closed", head=f"{owner}:{REVIEW}")
+        merged = [pr for pr in closed if (pr.get("head") or {}).get("sha") == tip]
+        if len(merged) != 1:
+            raise SyncError("The inactive review branch is unmanaged or has ambiguous merge ownership; inspect before retrying")
+        pr = merged[0]
+        self.managed(pr, tip)
+        merge = pr.get("merge_commit_sha")
+        if not pr.get("merged_at") or not isinstance(merge, str) or not OID.fullmatch(merge):
+            raise SyncError("The inactive review pull request was not merged with its recorded tip; inspect before retrying")
+        try:
+            retained = git.ancestor(tip, merge) and git.ancestor(merge, base)
+        except SyncError as exc:
+            raise SyncError("The inactive review pull request merge is absent from the pinned base; inspect before retrying") from exc
+        if not retained:
+            raise SyncError("The pinned base does not retain the exact review tip through its merge; inspect before retrying")
+        return None
+
     def find(self, state):
         query = urlencode({"state": state, "base": BASE, "head": self.repo.split("/")[0] + ":" + REVIEW,
                            "sort": "updated", "direction": "desc", "per_page": 2 if state == "open" else 1})
@@ -560,10 +623,12 @@ def collect_plan(git, origin, upstream, prs, check_driver):
     mode, target, paths = plan(git, base, source)
     if review:
         git.fetch(origin, REVIEW, review)
-        check_review_tip(git, review)
-    previous = prs.current()
-    if previous and previous["head"]["sha"] != review:
-        raise SyncError("Review PR head changed; rerun")
+    observed = prs.current()
+    previous = prs.review_state(git, base, review)
+    observed_id = None if observed is None else (observed["number"], observed["head"]["sha"])
+    previous_id = None if previous is None else (previous["number"], previous["head"]["sha"])
+    if observed_id != previous_id:
+        raise SyncError("Review pull request changed while planning; rerun")
     return SyncPlan(mode, base, source, target, review or ""), previous, paths
 
 
