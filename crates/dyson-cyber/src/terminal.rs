@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -71,6 +71,144 @@ fn winsize(cols: u16, rows: u16) -> libc::winsize {
     }
 }
 
+/// Own a freshly returned fd, or fail with the errno it reported.
+fn owned(fd: RawFd) -> std::io::Result<File> {
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the caller just received this fd and nothing else owns it.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Mark `file` close-on-exec, so an unrelated fork and exec in another
+/// thread cannot inherit it.
+fn set_cloexec(file: &File) -> std::io::Result<()> {
+    // SAFETY: fcntl on an fd this function was given to guard.
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Duplicate a descriptor with close-on-exec already set on the copy.
+///
+/// `File::try_clone` uses `dup`, and the copy is inheritable until a second
+/// `fcntl` lands. During that gap any unrelated child forked by another
+/// thread keeps the descriptor past exec.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn dup_cloexec(fd: RawFd) -> std::io::Result<File> {
+    // SAFETY: F_DUPFD_CLOEXEC returns a new fd or -1.
+    owned(unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn dup_cloexec(fd: RawFd) -> std::io::Result<File> {
+    // SAFETY: dup returns a new fd or -1.
+    let file = owned(unsafe { libc::dup(fd) })?;
+    set_cloexec(&file)?;
+    Ok(file)
+}
+
+/// Open a pty whose master and slave are close-on-exec from the moment they
+/// exist, sized before the shell starts: herdr refuses a 0x0 grid.
+///
+/// The slave must never be inheritable by anything except the shell it is
+/// handed to. A leaked slave keeps the master from reporting end of file, so
+/// the terminal would stay `alive`, hold its [`LIMIT`] slot and never send
+/// [`Chunk::End`], long after its own process exited.
+#[cfg(target_os = "linux")]
+fn open_pty(size: &libc::winsize) -> std::io::Result<(File, File)> {
+    // SAFETY: posix_openpt returns a new fd or -1; the flags are constants.
+    let master =
+        owned(unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) })?;
+    // SAFETY: both calls only act on the pty master this function owns.
+    if unsafe { libc::grantpt(master.as_raw_fd()) } != 0
+        || unsafe { libc::unlockpt(master.as_raw_fd()) } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: TIOCGPTPEER returns the slave for this master without a path
+    // lookup, and applies O_CLOEXEC to the fd it returns.
+    let slave = owned(unsafe {
+        libc::ioctl(
+            master.as_raw_fd(),
+            libc::TIOCGPTPEER as _,
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    });
+    let slave = match slave {
+        Ok(slave) => slave,
+        // Kernels before 4.13 have no TIOCGPTPEER; the name is opened with
+        // O_CLOEXEC instead, which keeps the same guarantee.
+        Err(_) => open_slave_by_name(&master)?,
+    };
+    // Both were created with O_CLOEXEC; re-assert it so a kernel that ignored
+    // the flag cannot leak the descriptor to another child.
+    set_cloexec(&master)?;
+    set_cloexec(&slave)?;
+    set_winsize(&master, size)?;
+    Ok((master, slave))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_pty(size: &libc::winsize) -> std::io::Result<(File, File)> {
+    let (mut master_fd, mut slave_fd) = (-1, -1);
+    let mut size = *size;
+    // SAFETY: openpty writes two fds into the out-pointers; the size is read
+    // only.
+    let rc = unsafe {
+        libc::openpty(
+            &raw mut master_fd,
+            &raw mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut size,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: openpty just returned both fds, owned by nothing else.
+    let (master, slave) = unsafe { (File::from_raw_fd(master_fd), File::from_raw_fd(slave_fd)) };
+    // No atomic equivalent on these platforms: close the gap by marking both
+    // descriptors before anything can be spawned.
+    set_cloexec(&master)?;
+    set_cloexec(&slave)?;
+    Ok((master, slave))
+}
+
+#[cfg(target_os = "linux")]
+fn open_slave_by_name(master: &File) -> std::io::Result<File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut name = [0i8; 128];
+    // SAFETY: ptsname_r writes at most `name.len()` bytes.
+    let rc = unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) };
+    if rc != 0 {
+        return Err(std::io::Error::from_raw_os_error(rc));
+    }
+    // SAFETY: ptsname_r wrote a NUL-terminated string into `name`.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(name.to_bytes()));
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(path)
+}
+
+#[cfg(target_os = "linux")]
+fn set_winsize(master: &File, size: &libc::winsize) -> std::io::Result<()> {
+    // SAFETY: TIOCSWINSZ reads a winsize from a valid pointer.
+    let rc = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, size) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// herdr when installed, in its own systemd scope when systemd is there;
 /// else a login bash.
 pub fn default_shell() -> Vec<String> {
@@ -89,37 +227,19 @@ pub fn default_shell() -> Vec<String> {
 
 impl Terminal {
     fn spawn(argv: &[String], cwd: &PathBuf, cols: u16, rows: u16) -> std::io::Result<Arc<Self>> {
-        let (mut master_fd, mut slave_fd) = (-1, -1);
-        let mut size = winsize(cols, rows);
-        // SAFETY: openpty writes two fds into the out-pointers; the size is
-        // read only. Sizing the terminal here, before the shell starts,
-        // matters: herdr refuses a 0x0 grid.
-        let rc = unsafe {
-            libc::openpty(
-                &raw mut master_fd,
-                &raw mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &raw mut size,
-            )
-        };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: openpty just returned both fds, owned by nothing else.
-        let (master, slave) =
-            unsafe { (File::from_raw_fd(master_fd), File::from_raw_fd(slave_fd)) };
-        // The shell must not inherit the master side.
-        // SAFETY: fcntl on an fd this function owns.
-        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        let (master, slave) = open_pty(&winsize(cols, rows))?;
         let mut command = Command::new(&argv[0]);
         crate::launcher_env::configure_terminal_command(&mut command);
+        // Every descriptor the parent keeps is close-on-exec, so no unrelated
+        // child can inherit the pty. The child's own stdio gets fresh fds from
+        // `dup2` during spawn, which clears the flag on 0, 1 and 2.
         command
             .args(&argv[1..])
             .current_dir(cwd)
-            .stdin(slave.try_clone()?)
-            .stdout(slave.try_clone()?)
-            .stderr(slave);
+            .stdin(dup_cloexec(slave.as_raw_fd())?)
+            .stdout(dup_cloexec(slave.as_raw_fd())?)
+            .stderr(dup_cloexec(slave.as_raw_fd())?);
+        drop(slave);
         // SAFETY: only async-signal-safe calls between fork and exec: a new
         // session, with the pty (stdin) as its controlling terminal.
         unsafe {
@@ -132,7 +252,7 @@ impl Terminal {
         }
         let mut child = command.spawn()?;
         drop(command);
-        let reader = master.try_clone()?;
+        let reader = dup_cloexec(master.as_raw_fd())?;
         let terminal = Arc::new(Self {
             id: uuid::Uuid::new_v4().simple().to_string(),
             created_at: crate::runs::now(),
@@ -343,7 +463,11 @@ impl Terminals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
     use std::time::Duration;
+
+    /// Longer than [`KILL_AFTER`], so a forced kill still lands inside it.
+    const END_WATCHDOG: Duration = Duration::from_secs(20);
 
     async fn read_until(rx: &mut mpsc::Receiver<Chunk>, needle: &[u8]) -> (Vec<u8>, bool) {
         let mut out = Vec::new();
@@ -360,6 +484,83 @@ mod tests {
         }
     }
 
+    /// Drain output until the terminal reports its end, or the guard expires.
+    async fn wait_end(rx: &mut mpsc::Receiver<Chunk>, guard: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + guard;
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(Chunk::Data(_))) => continue,
+                Ok(Some(Chunk::End) | None) => return true,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    fn is_cloexec(file: &File) -> bool {
+        // SAFETY: F_GETFD only reads flags from a valid fd.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+        flags >= 0 && flags & libc::FD_CLOEXEC != 0
+    }
+
+    #[test]
+    fn both_pty_descriptors_are_close_on_exec() {
+        let (master, slave) = open_pty(&winsize(80, 24)).unwrap();
+        assert!(
+            is_cloexec(&master),
+            "the master is inheritable by an unrelated exec"
+        );
+        assert!(
+            is_cloexec(&slave),
+            "the slave is inheritable by an unrelated exec"
+        );
+    }
+
+    #[test]
+    fn duplicated_descriptors_are_close_on_exec() {
+        let (master, _slave) = open_pty(&winsize(80, 24)).unwrap();
+        let duplicate = dup_cloexec(master.as_raw_fd()).unwrap();
+        assert!(
+            is_cloexec(&duplicate),
+            "a duplicate is inheritable by an unrelated exec"
+        );
+    }
+
+    /// Regression: the slave used to be created inheritable. Any child forked
+    /// by another thread during that window kept it past exec, so the master
+    /// never reported end of file and the terminal held its slot forever.
+    #[test]
+    fn an_unrelated_child_cannot_hold_a_pty_open() {
+        let (master, slave) = open_pty(&winsize(80, 24)).unwrap();
+        // This is the window the terminal used to leak in: the slave exists
+        // and is not yet the shell's stdio.
+        let mut unrelated = Command::new("/bin/sh")
+            .args(["-c", "sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        drop(slave);
+        let mut pty = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd with a valid fd; the call only writes revents.
+        let ready = unsafe { libc::poll(&mut pty, 1, 2_000) };
+        let unrelated_still_running = unrelated.try_wait().unwrap().is_none();
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+        assert!(
+            unrelated_still_running,
+            "the dummy child exited before the guard ran; the test proves nothing"
+        );
+        assert!(
+            ready > 0,
+            "the unrelated child kept the pty slave open after the parent dropped it"
+        );
+    }
+
     #[tokio::test]
     async fn a_shell_is_sized_survives_reattach_and_hangs_up() {
         let temp = tempfile::tempdir().unwrap();
@@ -369,10 +570,16 @@ mod tests {
         let mut first = terminal.attach();
         terminal.write(b"echo glitch-$((40+2)); stty size\n");
         let (out, _) = read_until(&mut first, b"30 100").await;
-        assert!(String::from_utf8_lossy(&out).contains("glitch-42"));
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("glitch-42"));
+        assert!(text.contains("30 100"), "the shell did not start at 100x30");
         terminal.resize(90, 20);
         terminal.write(b"stty size\n");
-        read_until(&mut first, b"20 90").await;
+        let (resized, _) = read_until(&mut first, b"20 90").await;
+        assert!(
+            String::from_utf8_lossy(&resized).contains("20 90"),
+            "the resize did not reach the shell"
+        );
         drop(first);
         // A second attach gets the scrollback first.
         let mut second = terminal.attach();
@@ -380,8 +587,10 @@ mod tests {
         assert!(String::from_utf8_lossy(&replay).contains("glitch-42"));
         assert_eq!(terminals.list().len(), 1);
         terminals.close(&view.id).unwrap();
-        let (_, ended) = read_until(&mut second, b"\x00never").await;
-        assert!(ended);
+        assert!(
+            wait_end(&mut second, END_WATCHDOG).await,
+            "the closed terminal never reported its end"
+        );
         assert!(terminals.get(&view.id).is_none());
     }
 
@@ -418,15 +627,18 @@ mod tests {
             vec![
                 "/bin/sh".into(),
                 "-c".into(),
-                "trap '' HUP; sleep 60".into(),
+                // A builtin loop, so the trap is armed before `ready` is
+                // printed and nothing but the shell itself holds the pty.
+                "trap '' HUP; echo ready; while :; do :; done".into(),
             ],
             temp.path(),
         );
         terminals.kill_after = Duration::from_millis(300);
         let view = terminals.create(80, 24).unwrap();
         let terminal = terminals.get(&view.id).unwrap();
-        // Let the shell install its trap.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut events = terminal.attach();
+        let (_, ended) = read_until(&mut events, b"ready").await;
+        assert!(!ended, "the shell never armed its trap and signalled ready");
         terminals.close(&view.id).unwrap();
         assert!(
             terminals.list().is_empty(),
@@ -437,15 +649,11 @@ mod tests {
             1,
             "a closing terminal is still tracked (and counts against LIMIT)"
         );
-        let mut ended = false;
-        for _ in 0..40 {
-            if !terminal.alive() {
-                ended = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(ended, "the shell ignoring SIGHUP was never killed");
+        assert!(
+            wait_end(&mut events, END_WATCHDOG).await,
+            "the shell ignoring SIGHUP was never killed"
+        );
+        assert!(!terminal.alive());
         assert!(terminals.list().is_empty());
         assert!(terminals.all.lock().unwrap().is_empty());
     }
