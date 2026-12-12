@@ -26,6 +26,7 @@ class Pulls:
         self.url = "https://example.invalid/review"
         self.method = []
         self.other = []
+        self.history = []
 
     def current(self):
         if self.row:
@@ -36,15 +37,19 @@ class Pulls:
     def api(self, endpoint, payload=None, method="GET"):
         if method == "GET":
             query = parse_qs(urlsplit(endpoint).query)
-            rows = ([self.closed] if self.closed else []) + self.other \
-                if query.get("state") == ["closed"] else ([self.current()] if self.row else []) + self.other
+            if query.get("state") == ["closed"]:
+                rows = self.history + ([self.closed] if self.closed else [])
+            else:
+                rows = ([self.current()] if self.row else []) + self.other
             if "head" in query:
                 owner, ref = query["head"][0].split(":", 1)
                 rows = [row for row in rows if row["head"]["ref"] == ref
                         and row["head"]["repo"]["full_name"].split("/", 1)[0] == owner]
             if "base" in query:
                 rows = [row for row in rows if row["base"]["ref"] == query["base"][0]]
-            return rows
+            size = int(query["per_page"][0])
+            start = (int(query.get("page", ["1"])[0]) - 1) * size
+            return rows[start:start + size]
         self.method.append(method)
         if method == "POST":
             assert self.row is None
@@ -222,6 +227,107 @@ class ForkSync(unittest.TestCase):
         self.assertEqual(self.refs(), (candidate.base, None))
         self.assertEqual(self.api.method, [])
 
+    def assert_refused_without_writes(self, candidate, result="failure"):
+        before = self.refs()
+        with patch.object(self.git, "push", wraps=self.git.push) as push, self.assertRaises(SyncError):
+            apply(self.git, self.origin, self.upstream, self.prs, candidate, ci_result=result)
+        push.assert_not_called()
+        self.assertEqual(self.refs(), before)
+        self.assertEqual(self.api.method, [])
+
+    def test_same_tip_pr_replacement_closure_and_appearance_across_ci(self):
+        self.change(self.up, {"new": "park this"})
+        self.run_sync("failure")
+        self.api.method.clear()
+        original = self.api.row
+        active = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "active.bundle")
+        self.api.row = original | {"number": 2}
+        for result in ("success", "failure"):
+            self.assert_refused_without_writes(active, result)
+        self.api.closed, self.api.row = original, None
+        self.assert_refused_without_writes(active, "success")
+        inactive = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "inactive.bundle")
+        self.api.row, self.api.closed = original, None
+        self.assert_refused_without_writes(inactive, "success")
+
+    def test_merged_evidence_identity_is_pinned_even_if_refs_are_unchanged(self):
+        self.merged_manual_review()
+        self.change(self.up, {"new": "candidate"})
+        candidate = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle")
+        self.api.closed["number"] += 1
+        self.assert_refused_without_writes(candidate, "success")
+
+    def test_active_use_during_report_refuses_before_push(self):
+        _, tip = self.merged_manual_review()
+        self.change(self.up, {"new": "candidate"})
+        candidate = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle")
+        for base in (REVIEW, BASE):
+            def report(*args, target=base):
+                row = self.pull(tip, base=target)
+                if target == REVIEW:
+                    row["head"]["ref"] = "repair"
+                self.api.other = [row]
+                return "fixture"
+
+            with self.subTest(base=base), patch("sync_upstream.ci_failure_report", side_effect=report):
+                self.assert_refused_without_writes(candidate)
+            self.api.other.clear()
+
+    def test_newer_unmanaged_closed_pr_refuses_before_parking(self):
+        self.merged_manual_review()
+        source = self.change(self.up, {"new": "candidate"})
+        self.api.history = [self.pull(source, body="manual", number=100)]
+        candidate = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle")
+        self.assert_refused_without_writes(candidate)
+
+    def test_closed_history_second_page_required_before_bundle_or_push(self):
+        _, tip = self.merged_manual_review()
+        self.change(self.up, {"new": "candidate"})
+        before = self.refs()
+        original = self.api.closed
+        self.api.history = [original] + [self.pull(f"{n:040x}", number=n) for n in range(100, 199)]
+        self.api.closed = None
+        candidate = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "control.bundle")
+        self.api.closed = original | {"number": 200}
+        bundle = self.root / "refused.bundle"
+        with self.assertRaisesRegex(SyncError, "ambiguous"):
+            prepare(self.git, self.origin, self.upstream, self.prs, bundle)
+        self.assertFalse(bundle.exists())
+        self.assertEqual(candidate.review, tip)
+        self.assert_refused_without_writes(candidate, "success")
+        self.api.closed = None
+
+        def interrupted(endpoint, *args):
+            if parse_qs(urlsplit(endpoint).query).get("page") == ["2"]:
+                raise SyncError("page unavailable")
+            return self.api.api(endpoint, *args)
+
+        with patch.object(self.prs, "api", side_effect=interrupted):
+            with self.assertRaisesRegex(SyncError, "page unavailable"):
+                prepare(self.git, self.origin, self.upstream, self.prs, bundle)
+            self.assert_refused_without_writes(candidate, "success")
+        self.assertFalse(bundle.exists())
+        self.assertEqual(before, self.refs())
+
+    def test_publication_does_not_edit_a_replacement_after_push(self):
+        self.change(self.up, {"new": "first"})
+        self.run_sync("failure")
+        self.api.method.clear()
+        self.change(self.up, {"new": "second"})
+        candidate = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "candidate.bundle")
+        push = self.git.push
+
+        def replace_after_push(*args):
+            push(*args)
+            self.api.row = self.api.row | {"number": 2}
+
+        with (patch.object(self.git, "push", side_effect=replace_after_push),
+              self.assertRaisesRegex(SyncError, "before publication")):
+            apply(self.git, self.origin, self.upstream, self.prs, candidate, ci_result="failure")
+        self.assertEqual(self.refs()[0], candidate.base)
+        self.assertNotEqual(self.refs()[1], candidate.review)
+        self.assertEqual(self.api.method, [])
+
     def test_prepare_bundles_the_exact_candidate_without_publishing(self):
         base = self.change(self.fork, {"local": "keep"})
         source = self.change(self.up, {"remote": "up"})
@@ -256,7 +362,8 @@ class ForkSync(unittest.TestCase):
               patch.object(sys, "argv", [SCRIPT, "prepare", str(bundle)])):
             main()
             self.assertEqual(trust.call_args.args[1], original[0])
-        expected = dict(mode="fast-forward", base=original[0], source=source, target=source, review="")
+        expected = {"mode": "fast-forward", "base": original[0], "source": source,
+                    "target": source, "review": "", "lifecycle": "none"}
         self.assertEqual(dict(line.split("=", 1) for line in output.read_text().splitlines()), expected)
         with (patch.dict(os.environ, env), patch("sync_upstream.Remote", side_effect=[self.origin, self.upstream]),
               patch("sync_upstream.verify_driver") as trust, patch("sync_upstream.GitHub") as prs,
@@ -295,16 +402,19 @@ class ForkSync(unittest.TestCase):
         self.assertEqual(self.api.method, [])
 
     def test_apply_rejects_invalid_or_missing_explicit_plan_fields(self):
-        values = dict(EXPECTED_MODE="fast-forward", EXPECTED_BASE="a" * 40, EXPECTED_SOURCE="b" * 40,
-                      EXPECTED_TARGET="b" * 40, EXPECTED_REVIEW="")
+        values = {"EXPECTED_MODE": "fast-forward", "EXPECTED_BASE": "a" * 40, "EXPECTED_SOURCE": "b" * 40,
+                  "EXPECTED_TARGET": "b" * 40, "EXPECTED_REVIEW": "", "EXPECTED_LIFECYCLE": "none"}
         for field, replacement in (("EXPECTED_MODE", "clean"), ("EXPECTED_TARGET", "HEAD"),
-                                   ("EXPECTED_REVIEW", "fork/master")):
-            with self.subTest(field=field), patch.dict(os.environ, values | {field: replacement}):
-                with self.assertRaisesRegex(SyncError, "Invalid prepared sync plan"):
-                    expected_plan()
-        del values["EXPECTED_REVIEW"]
-        with patch.dict(os.environ, values, clear=True), self.assertRaisesRegex(SyncError, "EXPECTED_REVIEW"):
-            expected_plan()
+                                   ("EXPECTED_REVIEW", "fork/master"), ("EXPECTED_LIFECYCLE", ""),
+                                   ("EXPECTED_LIFECYCLE", "b" * 63)):
+            with (self.subTest(field=field), patch.dict(os.environ, values | {field: replacement}),
+                  self.assertRaisesRegex(SyncError, "Invalid prepared sync plan")):
+                expected_plan()
+        for missing in ("EXPECTED_REVIEW", "EXPECTED_LIFECYCLE"):
+            env = values.copy()
+            del env[missing]
+            with patch.dict(os.environ, env, clear=True), self.assertRaisesRegex(SyncError, missing):
+                expected_plan()
 
     def test_apply_rejects_drift_in_every_field_before_any_mutation(self):
         base = self.change(self.fork, {"shared": "ours"})
