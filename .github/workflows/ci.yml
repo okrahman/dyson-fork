@@ -12,6 +12,8 @@ on:
         required: true
         type: string
   pull_request:
+    # Returning to draft cancels in-flight CI through the concurrency group.
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
   push:
     branches: [master]
 
@@ -29,6 +31,7 @@ concurrency:
 
 jobs:
   rust:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -101,6 +104,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   frontend:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
