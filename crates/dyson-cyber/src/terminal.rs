@@ -95,19 +95,13 @@ fn set_cloexec(file: &File) -> std::io::Result<()> {
 ///
 /// `File::try_clone` uses `dup`, and the copy is inheritable until a second
 /// `fcntl` lands. During that gap any unrelated child forked by another
-/// thread keeps the descriptor past exec.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// thread keeps the descriptor past exec, which is the same lifetime leak the
+/// pty open closes. `F_DUPFD_CLOEXEC` is the atomic form and libc defines it
+/// for every Unix target this crate builds for (Linux, Android, macOS and the
+/// BSDs), so the copy is never inheritable.
 fn dup_cloexec(fd: RawFd) -> std::io::Result<File> {
     // SAFETY: F_DUPFD_CLOEXEC returns a new fd or -1.
     owned(unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) })
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn dup_cloexec(fd: RawFd) -> std::io::Result<File> {
-    // SAFETY: dup returns a new fd or -1.
-    let file = owned(unsafe { libc::dup(fd) })?;
-    set_cloexec(&file)?;
-    Ok(file)
 }
 
 /// Open a pty whose master and slave are close-on-exec from the moment they
@@ -183,7 +177,10 @@ fn open_slave_by_name(master: &File) -> std::io::Result<File> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let mut name = [0i8; 128];
+    // The C character type is platform-defined: signed on x86-64 Linux,
+    // unsigned on AArch64. `ptsname_r` and `CStr::from_ptr` require this
+    // exact pointee type.
+    let mut name = [0 as libc::c_char; 128];
     // SAFETY: ptsname_r writes at most `name.len()` bytes.
     let rc = unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) };
     if rc != 0 {
@@ -637,8 +634,18 @@ mod tests {
         let view = terminals.create(80, 24).unwrap();
         let terminal = terminals.get(&view.id).unwrap();
         let mut events = terminal.attach();
-        let (_, ended) = read_until(&mut events, b"ready").await;
-        assert!(!ended, "the shell never armed its trap and signalled ready");
+        let (seen, ended) = read_until(&mut events, b"ready").await;
+        let acknowledged = seen.windows(b"ready".len()).any(|w| w == b"ready");
+        if !acknowledged || ended {
+            // Leave nothing running when readiness fails: closing hangs the
+            // shell up and the guard waits for it to be reaped.
+            terminals.close(&view.id);
+            let _ = wait_end(&mut events, END_WATCHDOG).await;
+            panic!(
+                "the shell never armed its trap and printed ready (ended: {ended}): {:?}",
+                String::from_utf8_lossy(&seen)
+            );
+        }
         terminals.close(&view.id).unwrap();
         assert!(
             terminals.list().is_empty(),
