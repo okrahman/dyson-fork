@@ -641,17 +641,27 @@ class GitHub:
             self.managed(closed, closed["head"]["sha"])
             if not closed["merged_at"]:
                 if closed["head"]["sha"] != review:
-                    raise SyncError("Closed review PR belongs to a different tip; inspect before reopening")
+                    raise SyncError("Closed review PR belongs to a different tip; verify the parked commit and "
+                                    "reconcile the PR manually without moving the branch")
                 return "reopen", closed["number"]
         return "create", None
+
+    def reopen(self, git, base, tip, closed):
+        # Keep a denied reopen retryable at the exact closed head. Do not
+        # advertise the new candidate until its branch update has succeeded.
+        expected = ReviewState(closed, None, None).pin()
+        self.api(f"/{closed['number']}", {"state": "open"}, "PATCH")
+        if self.review_state(git, base, tip).pin() != expected:
+            raise SyncError("Review PR changed during reopen; inspect before retrying")
+        return expected
 
     def publish(self, action, old_pr, body, expected, title):
         operation, number = action
         if operation == "create":
             created = self.api("", {"base": BASE, "head": REVIEW, "title": title, "body": body}, "POST")
             number = created["number"]
-        elif operation == "reopen":
-            self.api(f"/{number}", {"state": "open", "title": title, "body": body}, "PATCH")
+        elif operation != "update":
+            raise SyncError("Expected an open review PR before publication")
         elif old_pr["body"] != body or old_pr["title"] != title:
             self.api(f"/{number}", {"title": title, "body": body}, "PATCH")
         current = self.active_review(expected, self.current())
@@ -731,13 +741,16 @@ def apply(git, origin, upstream, prs, expected, check_driver=None, ci_result=Non
         if refreshed.pin() != lifecycle or prs.publication(refreshed, review) != action:
             raise SyncError("Review PR changed during reporting; rerun")
         verify_refs(git, origin, upstream, candidate)
+        if action[0] == "reopen":
+            lifecycle = prs.reopen(git, base, review, refreshed.latest)
+            action = "update", action[1]
+            verify_refs(git, origin, upstream, candidate)
         if tip != review:
             git.push(origin, REVIEW, tip, review)
         live = prs.review_state(git, base, review, published_tip=tip)
         if live.pin() != lifecycle or prs.publication(live, review) != action:
             raise SyncError("Review PR changed before publication; inspect and rerun")
-        if git.refs(origin) != (base, tip):
-            raise SyncError("Fork or review branch moved before PR publication; rerun")
+        verify_refs(git, origin, upstream, candidate._replace(review=tip))
         prs.publish(action, live.active, body, tip, title)
         if git.refs(origin) != (base, tip):
             raise SyncError("Fork or review branch moved during PR publication; rerun")
@@ -752,8 +765,9 @@ def apply(git, origin, upstream, prs, expected, check_driver=None, ci_result=Non
         if state.active:
             current = prs.active_review(review, prs.current())
             if current:
-                if ReviewState(current, None, None).pin() != lifecycle or git.refs(origin) != (target, review):
+                if ReviewState(current, None, None).pin() != lifecycle:
                     raise SyncError("Review PR changed; inspect before closing")
+                verify_refs(git, origin, upstream, candidate._replace(base=target))
                 prs.close(current)
     return mode
 

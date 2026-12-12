@@ -62,7 +62,7 @@ class Pulls:
         else:
             if payload.get("state") == "open":
                 self.row, self.closed = self.closed, None
-            self.row.update({k: payload[k] for k in ("title", "body")})
+            self.row.update({k: payload[k] for k in ("title", "body") if k in payload})
         return self.row
 
 
@@ -327,6 +327,95 @@ class ForkSync(unittest.TestCase):
         self.assertEqual(self.refs()[0], candidate.base)
         self.assertNotEqual(self.refs()[1], candidate.review)
         self.assertEqual(self.api.method, [])
+
+    def assert_upstream_drift_after_push(self, result, ref):
+        self.change(self.up, {"new": "first"})
+        self.run_sync("failure")
+        self.api.method.clear()
+        self.change(self.up, {"new": "second"})
+        before = self.refs()
+        push = self.git.push
+
+        def advance(*args):
+            push(*args)
+            self.change(self.up, {"new": "third"})
+
+        with (patch.object(self.git, "push", side_effect=advance) as pushed,
+              self.assertRaisesRegex(SyncError, "Upstream branch moved")):
+            self.run_sync(result)
+        pushed.assert_called_once()
+        _, branch, new, old = pushed.call_args.args
+        self.assertEqual(branch, ref)
+        self.assertEqual(old, before[0] if ref == BASE else before[1])
+        self.assertEqual(self.refs(), (new, before[1]) if ref == BASE else (before[0], new))
+        self.assertEqual(self.api.method, [])
+        self.assertIsNotNone(self.api.row)
+
+    def test_upstream_drift_holds_update_after_review_push(self):
+        self.assert_upstream_drift_after_push("failure", REVIEW)
+
+    def test_upstream_drift_holds_close_after_default_push(self):
+        self.assert_upstream_drift_after_push("success", BASE)
+
+    def test_denied_reopen_preserves_old_tip_and_fresh_retry_pushes_once(self):
+        self.change(self.up, {"new": "first"})
+        self.run_sync("failure")
+        self.prs.close(self.api.row)
+        before = self.refs()
+        self.change(self.up, {"new": "second"})
+        self.api.method.clear()
+
+        def deny(endpoint, payload=None, method="GET"):
+            if method == "PATCH":
+                self.assertEqual(endpoint, "/1")
+                self.assertEqual(payload.get("state"), "open")
+                raise SyncError("reopen denied")
+            return self.api.api(endpoint, payload, method)
+
+        with patch.object(self.git, "push", wraps=self.git.push) as pushed:
+            with patch.object(self.prs, "api", side_effect=deny), self.assertRaisesRegex(SyncError, "denied"):
+                self.run_sync("failure")
+            pushed.assert_not_called()
+            self.assertEqual(self.refs(), before)
+            self.assertEqual(self.api.closed["head"]["sha"], before[1])
+            self.run_sync("failure")
+            self.run_sync("failure")
+            pushed.assert_called_once_with(self.origin, REVIEW, self.refs()[1], before[1])
+        self.assertEqual(self.api.row["number"], 1)
+        self.assertEqual(self.api.method, ["PATCH", "PATCH"])
+        self.assertNotEqual(self.refs()[1], before[1])
+        self.assertEqual(self.refs()[0], before[0])
+
+    def test_reopen_identity_drift_blocks_branch_change(self):
+        self.change(self.up, {"new": "first"})
+        self.run_sync("failure")
+        self.prs.close(self.api.row)
+        before = self.refs()
+        self.api.method.clear()
+        self.change(self.up, {"new": "second"})
+
+        def replace(endpoint, payload=None, method="GET"):
+            result = self.api.api(endpoint, payload, method)
+            if method == "PATCH":
+                self.api.row["number"] += 1
+            return result
+
+        with (patch.object(self.prs, "api", side_effect=replace),
+              patch.object(self.git, "push", wraps=self.git.push) as pushed,
+              self.assertRaisesRegex(SyncError, "reopen")):
+            self.run_sync("failure")
+        pushed.assert_not_called()
+        self.assertEqual(before, self.refs())
+        self.assertEqual(self.api.method, ["PATCH"])
+
+    def test_unrelated_closed_tip_cannot_reopen(self):
+        self.change(self.up, {"new": "first"})
+        self.run_sync("failure")
+        self.prs.close(self.api.row)
+        self.api.method.clear()
+        self.api.closed["head"]["sha"] = "b" * 40
+        candidate = prepare(self.git, self.origin, self.upstream, self.prs, self.root / "retry.bundle")
+        self.assert_refused_without_writes(candidate)
 
     def test_prepare_bundles_the_exact_candidate_without_publishing(self):
         base = self.change(self.fork, {"local": "keep"})
