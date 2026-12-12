@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Icon, Kbd } from './icons.jsx';
-import { NAVS } from './views.jsx';
+import { NAVS, CYBER_NAV } from './views.jsx';
 import { FALLBACK_SLASH_COMMANDS } from '../store/constants.js';
 import { Modal } from 'dyson-common-ui';
 
@@ -14,12 +14,14 @@ export function buildCommandItems({
   onOpenMindFile,
   onInsertSlash,
   slashCommands = FALLBACK_SLASH_COMMANDS,
+  cyberEnabled = false,
 } = {}) {
   const items = [];
   const commands = Array.isArray(slashCommands) && slashCommands.length
     ? slashCommands
     : FALLBACK_SLASH_COMMANDS;
-  for (const nav of NAVS) {
+  const navs = cyberEnabled ? [...NAVS, CYBER_NAV] : NAVS;
+  for (const nav of navs) {
     items.push({
       id: `view:${nav.id}`,
       kind: 'View',

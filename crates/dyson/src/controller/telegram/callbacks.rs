@@ -116,6 +116,7 @@ pub(super) async fn handle_callback_query(
 ///
 /// Converts the Telegram-specific emoji reaction into a domain-level
 /// `FeedbackEntry` before passing it to the store.
+#[allow(clippy::cognitive_complexity)]
 pub(super) async fn handle_reaction(
     reaction: &types::MessageReactionUpdated,
     agents: &tokio::sync::RwLock<HashMap<i64, Arc<ChatEntry>>>,

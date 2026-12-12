@@ -117,6 +117,7 @@ impl Tool for SearchFilesTool {
         let walker = dyson_ast::walk_dir_filtered(&search_dir, include_glob);
 
         let working_dir_canon = crate::tool::canonical_or_self(&ctx.working_dir);
+        let cyber_ws = ctx.cyber_workspace.clone();
 
         let pattern_owned = pattern_str.to_string();
         // Walk and search — this is CPU-bound, so run in a blocking task.
@@ -132,6 +133,12 @@ impl Tool for SearchFilesTool {
                 let path = entry.path();
                 if !path.is_file() {
                     continue;
+                }
+                if let Some(ref ws) = cyber_ws {
+                    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                    if crate::cyber::validate_cyber_read_path(ws, &canon).is_err() {
+                        continue;
+                    }
                 }
 
                 let rel_path = path

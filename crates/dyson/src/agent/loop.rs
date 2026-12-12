@@ -450,6 +450,7 @@ impl Agent {
         output.flush()
     }
 
+    #[allow(clippy::cognitive_complexity)]
     async fn handle_iteration_response(
         &mut self,
         response: IterationResponse,
@@ -859,6 +860,7 @@ impl Agent {
     }
 
     /// Auto-compact if estimated context tokens exceed the threshold.
+    #[allow(clippy::cognitive_complexity)]
     async fn auto_compact_if_needed(&mut self, turn_system_prompt: &str, output: &mut dyn Output) {
         if self.conversation.messages.len() <= self.compaction_config.protect_head {
             return;
@@ -952,6 +954,7 @@ impl Agent {
     /// is to ask the controller whether a non-retryable error (e.g. "model
     /// doesn't support tools") should trigger a `RetryWithoutTools` or
     /// `RetryWithoutImages` recovery.
+    #[allow(clippy::cognitive_complexity)]
     async fn stream_with_retry(
         &mut self,
         skill_fragments: &str,

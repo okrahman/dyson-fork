@@ -271,6 +271,12 @@ impl Agent {
         self.tool_context
             .harness
             .attach(store.clone(), chat_id.clone());
+        if self.tool_context.current_chat_id.is_none() {
+            self.tool_context.current_chat_id = Some(chat_id.clone());
+        }
+        if let Some(ref mut cyber) = self.tool_context.cyber {
+            cyber.history = Some(store.clone());
+        }
         self.history_backend = Some(HistoryBackend { store, chat_id });
     }
 

@@ -55,6 +55,7 @@ impl Agent {
     }
 
     /// Check rate limits, analyze dependencies, and execute tool calls in phases.
+    #[allow(clippy::cognitive_complexity)]
     pub(super) async fn execute_tool_calls(
         &mut self,
         tool_calls: &[ToolCall],
@@ -290,6 +291,7 @@ impl Agent {
 
     /// Process a tool execution result: render to output, format for the LLM,
     /// send attached files, and append the tool_result message to history.
+    #[allow(clippy::cognitive_complexity)]
     fn handle_tool_result(
         &mut self,
         call: &ToolCall,
@@ -422,7 +424,17 @@ impl Agent {
         }
         self.save_dispatch(call, None)?;
         let result = self.execute_tool_call_timed(call).await;
-        self.save_dispatch(call, Some(&result))?;
+        if result
+            .as_ref()
+            .is_ok_and(|(out, _)| out.human_input.is_some())
+        {
+            // A tool that yielded a durable human-input gate has not performed
+            // its external side effect yet; mark the receipt yielded so resume
+            // can re-execute it cleanly after operator approval.
+            self.save_dispatch_yielded(call)?;
+        } else {
+            self.save_dispatch(call, Some(&result))?;
+        }
         result
     }
 
@@ -584,6 +596,7 @@ impl Agent {
     /// 2. On Allow: look up tool → `tool.run()` → `sandbox.after()`
     /// 3. On Deny: return error ToolOutput
     /// 4. On Redirect: look up redirected tool → run it → `sandbox.after()`
+    #[allow(clippy::cognitive_complexity)]
     async fn execute_tool_call(
         &self,
         call: &ToolCall,
@@ -712,6 +725,7 @@ impl Agent {
     /// Look up `name`, run it with `input`, post-process through
     /// `sandbox.after`, and notify the owning skill.  Shared by the
     /// Allow and Redirect sandbox arms so post-processing stays identical.
+    #[allow(clippy::cognitive_complexity)]
     async fn run_named_tool(
         &self,
         name: &str,
@@ -719,6 +733,18 @@ impl Agent {
         ctx: &ToolContext,
         scheduled_plan: &ToolExecutionPlan,
     ) -> Result<ToolOutput> {
+        if self.cyber_mode
+            && !crate::cyber::is_cyber_tool_allowed(name, &self.cyber_remote_mcp_tools)
+        {
+            tracing::warn!(
+                tool = name,
+                "cyber mode: denied disallowed tool at dispatch"
+            );
+            return Ok(ToolOutput::error(format!(
+                "Tool '{name}' is not permitted in cyber mode"
+            )));
+        }
+
         let Some(tool) = self.tool_registry.get(name) else {
             tracing::warn!(tool = name, "unknown tool");
             return Ok(ToolOutput::error(format!("Unknown tool '{name}'")));

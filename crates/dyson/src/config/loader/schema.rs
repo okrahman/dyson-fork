@@ -34,6 +34,27 @@ pub(super) struct JsonRoot {
     pub(super) voice: Option<JsonVoice>,
     /// Web search provider configuration.
     pub(super) web_search: Option<JsonWebSearch>,
+    /// Dyson Cyber mode configuration (`SWARM_CYBER=1`).
+    pub(super) cyber: Option<JsonCyber>,
+}
+
+/// The `"cyber"` object in `dyson.json`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct JsonCyber {
+    #[serde(default)]
+    pub(super) enabled: bool,
+    pub(super) runs_dir: Option<String>,
+    pub(super) ledger_dir: Option<String>,
+    pub(super) ledger_state_dir: Option<String>,
+    pub(super) ledger_socket: Option<String>,
+    pub(super) ledger_cap_dir: Option<String>,
+    pub(super) launcher_env_path: Option<String>,
+    pub(super) mcp_config_path: Option<String>,
+    pub(super) identity_forward_bind: Option<String>,
+    pub(super) launchers_dir: Option<String>,
+    pub(super) peer_routes_path: Option<String>,
+    pub(super) instance_id: Option<String>,
 }
 
 /// The `"voice"` object. Every field is optional.

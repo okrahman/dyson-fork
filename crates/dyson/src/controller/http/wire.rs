@@ -145,6 +145,10 @@ pub(crate) struct TurnBody {
     /// between tool batches; anything else drains as a normal queued run.
     #[serde(default)]
     pub(crate) queue_mode: Option<String>,
+    /// Optional investigation id to bind this conversation to in cyber mode
+    /// (verified operator only; ignored/rejected otherwise).
+    #[serde(default)]
+    pub(crate) investigation: Option<String>,
 }
 
 #[derive(Deserialize)]

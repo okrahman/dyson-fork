@@ -372,6 +372,20 @@ pub(crate) fn validate_tool_input(
 /// this limit, the subagent tool returns an error instead of spawning.
 pub const MAX_SUBAGENT_DEPTH: u8 = 3;
 
+/// Cyber runtime context passed to tools when running in `SWARM_CYBER=1` mode.
+#[derive(Clone)]
+pub struct CyberToolContext {
+    pub runtime: Arc<crate::cyber::CyberRuntime>,
+    /// Verified Swarm operator user id (`None` when the turn was initiated from
+    /// a local/unverified peer, in which case operator-only Board and filed
+    /// runs are unavailable).
+    pub user_id: Option<String>,
+    /// Active investigation id bound to this conversation, if any.
+    pub investigation: Option<String>,
+    /// Chat history handle for persisting/loading operator engagement boundaries.
+    pub history: Option<Arc<dyn dyson_persistence::ChatHistory>>,
+}
+
 /// Runtime context passed to every tool invocation.
 ///
 /// Tools should use this instead of querying the environment directly.
@@ -491,6 +505,12 @@ pub struct ToolContext {
     pub harness: crate::agent::task::TaskRuntime,
     /// Stable provider idempotency key for opted-in keyed tools.
     pub idempotency_key: Option<String>,
+    /// Workspace root for strict cyber read-path confinement (enforced even if
+    /// `sandbox_bypass` is set, blocking outside-workspace, hidden, and
+    /// `kb/{ledger,testing,glitch}` paths).
+    pub cyber_workspace: Option<PathBuf>,
+    /// Cyber runtime and per-turn verified operator identity/investigation.
+    pub cyber: Option<CyberToolContext>,
 }
 
 impl ToolContext {
@@ -512,6 +532,8 @@ impl ToolContext {
             current_chat_id: None,
             harness: crate::agent::task::TaskRuntime::default(),
             idempotency_key: None,
+            cyber_workspace: None,
+            cyber: None,
         }
     }
 
@@ -559,6 +581,12 @@ impl ToolContext {
     // the larger Err for ergonomic propagation.
     #[allow(clippy::result_large_err)]
     pub fn resolve_path(&self, user_path: &str) -> std::result::Result<SandboxedPath, ToolOutput> {
+        if let Some(ws) = &self.cyber_workspace {
+            let resolved = resolve_and_validate_path(&self.working_dir, user_path, None)
+                .map_err(ToolOutput::error)?;
+            crate::cyber::validate_cyber_read_path(ws, &resolved).map_err(ToolOutput::error)?;
+            return Ok(SandboxedPath::from_validated(resolved));
+        }
         resolve_and_validate_path(&self.working_dir, user_path, self.sandbox_bypass.as_ref())
             .map(SandboxedPath::from_validated)
             .map_err(ToolOutput::error)

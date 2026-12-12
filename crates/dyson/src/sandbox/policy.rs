@@ -218,6 +218,19 @@ pub fn default_policy(tool_name: &str, working_dir: &Path) -> SandboxPolicy {
             file_write: PathAccess::Allow,
             process_exec: Access::Deny,
         },
+        // Cyber harness, run inspection, and Board tools enforce their own
+        // schemas, approval gates, and workspace boundaries.
+        name if crate::cyber::CYBER_HARNESS_TOOLS.contains(&name)
+            || crate::cyber::CYBER_RUN_TOOLS.contains(&name)
+            || crate::cyber::CYBER_BOARD_TOOLS.contains(&name) =>
+        {
+            SandboxPolicy {
+                network: Access::Allow,
+                file_read: PathAccess::RestrictTo(vec![cwd]),
+                file_write: PathAccess::Deny,
+                process_exec: Access::Deny,
+            }
+        }
         // Unknown tools (including MCP) default to network-only.
         // MCP tools need network to communicate with their server.
         _ => SandboxPolicy {

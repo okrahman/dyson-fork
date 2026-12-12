@@ -173,6 +173,7 @@ fn catalogue_request(url: &str, key: &str) -> reqwest::RequestBuilder {
     workload_identity::attach(client.get(url).bearer_auth(key), key)
 }
 
+#[allow(clippy::cognitive_complexity)]
 pub(super) async fn list(state: &HttpState) -> Resp {
     // Resolve the active provider only as a fallback for standalone configs.
     // On managed Dysons the named `openrouter` route remains the catalogue

@@ -122,6 +122,7 @@ impl McpSkill {
         self
     }
 
+    #[allow(clippy::cognitive_complexity)]
     async fn do_mcp_handshake(
         &mut self,
         server_name: &str,

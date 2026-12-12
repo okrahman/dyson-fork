@@ -84,6 +84,7 @@ pub(super) async fn record_telegram_turn(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::cognitive_complexity)]
 pub(super) async fn run_agent_for_message(
     bot: BotApi,
     chat_id: ChatId,

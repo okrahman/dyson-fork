@@ -33,6 +33,9 @@ pub(super) async fn get(state: &HttpState) -> Resp {
         "name": name,
         "skills": skill_inventory(&inventory_settings),
         "state_sync": crate::swarm_state_sync::status_snapshot(),
+        "cyber": {
+            "enabled": state.cyber_enabled(),
+        },
     }))
 }
 

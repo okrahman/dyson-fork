@@ -243,6 +243,7 @@ pub(super) async fn existing_requested_chat(
     Some(json_ok(&serde_json::json!({ "id": id, "title": title })))
 }
 
+#[allow(clippy::cognitive_complexity)]
 async fn rotate_previous_chat(state: &HttpState, id: &str) -> Result<(), &'static str> {
     validate_existing_chat_id(id)?;
     if let Some(handle) = state.chats.lock().await.get(id).cloned() {
@@ -641,6 +642,7 @@ fn image_ext_for(mime: &str) -> &'static str {
     }
 }
 
+#[allow(clippy::cognitive_complexity)]
 pub(super) async fn delete(state: &HttpState, id: &str) -> Resp {
     // Sidebar dismiss.  Empty chats (no in-memory agent messages AND
     // no saved transcript) hard-delete their `{id}.json` — otherwise

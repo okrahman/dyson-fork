@@ -162,7 +162,7 @@ enum Commands {
 
 #[tokio::main(worker_threads = 1)]
 async fn main() -> dyson_core::error::Result<()> {
-    // Install ring as the rustls crypto provider (instead of the heavier aws-lc-rs default).
+    // Install aws-lc-rs as the rustls crypto provider (post-quantum hybrid key exchange first).
     dyson::http::ensure_crypto_provider();
 
     // Set up log file at ~/.dyson/dyson.log (best-effort; fall back to stderr-only).

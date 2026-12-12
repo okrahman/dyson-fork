@@ -83,6 +83,12 @@ async fn relay(
     suffix: &str,
     body: Option<CompleteRequest>,
 ) -> Resp {
+    if state.cyber_enabled() {
+        return json_status(
+            StatusCode::FORBIDDEN,
+            &serde_json::json!({ "error": "provider authentication is disabled in cyber mode" }),
+        );
+    }
     if !provider_enabled(state, provider) {
         return not_found();
     }
@@ -144,6 +150,12 @@ pub(super) async fn complete(
     state: &HttpState,
     provider: SubscriptionProvider,
 ) -> Resp {
+    if state.cyber_enabled() {
+        return json_status(
+            StatusCode::FORBIDDEN,
+            &serde_json::json!({ "error": "provider authentication is disabled in cyber mode" }),
+        );
+    }
     if req.method() != Method::POST {
         return not_found();
     }

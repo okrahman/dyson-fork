@@ -42,6 +42,7 @@
 
 #[cfg(feature = "cedar")]
 pub mod cedar_sandbox;
+pub mod cyber;
 pub mod no_sandbox;
 pub mod os;
 pub mod policy;
@@ -153,6 +154,18 @@ pub trait Sandbox: Send + Sync {
     /// bypass — there is no other way to mint one in production
     /// code outside `main.rs`'s CLI argument boundary.
     fn sandbox_bypass(&self) -> Option<&SandboxBypassGuard> {
+        None
+    }
+
+    /// When running in `SWARM_CYBER=1` mode, returns the workspace root under
+    /// which read-only code-intelligence tools are strictly confined.
+    fn cyber_workspace(&self) -> Option<&std::path::Path> {
+        None
+    }
+
+    /// When running in `SWARM_CYBER=1` mode, returns the set of explicitly
+    /// registered remote HTTP MCP tool names permitted at dispatch.
+    fn cyber_remote_mcp_tools(&self) -> Option<&std::collections::HashSet<String>> {
         None
     }
 
@@ -437,6 +450,7 @@ fn binary_on_path(name: &str) -> bool {
 ///
 /// The `Arc` wrapper enables subagents to share the parent's sandbox without
 /// cloning the entire sandbox tree.
+#[allow(clippy::cognitive_complexity)]
 pub fn create_sandbox(
     config: &crate::config::SandboxConfig,
     sandbox_bypass: Option<SandboxBypassGuard>,

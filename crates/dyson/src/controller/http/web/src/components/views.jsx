@@ -35,6 +35,7 @@ const NAVS = [
   { id: 'activity',  name: 'Activity',      k: '4', icon: 'activity' },
   { id: 'audit',     name: 'Audit',         k: '5', icon: 'gauge' },
 ];
+const CYBER_NAV = { id: 'cyber', name: 'Cyber', k: '6', icon: 'shield' };
 
 const CHATGPT_SUBSCRIPTION_PROVIDER = 'chatgpt-subscription';
 const CLAUDE_SUBSCRIPTION_PROVIDER = 'claude-subscription';
@@ -117,6 +118,8 @@ function TopBar({ view, setView, onToggleLeft, onNewChat, running, nextRunModel,
   const model = useAppState(s => s.activeModel);
   const providers = useAppState(s => s.providers);
   const agentName = useAppState(s => s.agentName);
+  const cyberEnabled = useAppState(s => s.cyberEnabled);
+  const navItems = cyberEnabled ? [...NAVS, CYBER_NAV] : NAVS;
   // Swarm's way back (`GET /_swarm/context`, answered by the Swarm proxy, never
   // the agent). Null on a self-hosted Dyson, so no bar is drawn.
   const swarm = useSwarmContext();
@@ -151,7 +154,9 @@ function TopBar({ view, setView, onToggleLeft, onNewChat, running, nextRunModel,
     ? 'Workspace files'
     : view === 'artefacts'
       ? 'Artifacts'
-      : 'Conversations';
+      : view === 'cyber'
+        ? 'Cyber tools'
+        : 'Conversations';
 
   // Fetch the full catalogue lazily the first time the menu opens.  Older
   // test/embed clients may not expose listModels — degrade to the
@@ -218,7 +223,7 @@ function TopBar({ view, setView, onToggleLeft, onNewChat, running, nextRunModel,
 
   return (
     <>
-    <div className="topbar">
+    <div className={`topbar${cyberEnabled ? ' has-cyber' : ''}`}>
       <button className="menu-toggle" title={drawerTitle} aria-label={drawerTitle} onClick={onToggleLeft}>
         <Icon name="menu" size={14}/>
       </button>
@@ -230,7 +235,7 @@ function TopBar({ view, setView, onToggleLeft, onNewChat, running, nextRunModel,
       <SwarmBar context={swarm}/>
       <div className="brand"><DysonMark className="brand-logo" size={22} aria-hidden="true"/><div className="name">{brandLabel(agentName)}</div></div>
       <nav aria-label="Workspace">
-        {NAVS.map(n => (
+        {navItems.map(n => (
           <button key={n.id} className={view === n.id ? 'active' : ''} onClick={() => setView(n.id)}
                   aria-label={n.name} aria-current={view === n.id ? 'page' : undefined}>
             <Icon name={n.icon} size={13}/> <span>{n.name}</span> <span className="k">⌘{n.k}</span>
@@ -488,4 +493,4 @@ function ConvRow({ c, active, onOpen, onDelete }) {
   );
 }
 
-export { TopBar, LeftRail, NAVS };
+export { TopBar, LeftRail, NAVS, CYBER_NAV };

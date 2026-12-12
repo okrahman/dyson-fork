@@ -13,6 +13,7 @@ use dyson_telegram::media::{DocumentKind, DownloadLimits, classify_document, eff
 /// message fields and downloading via the Bot API.  Media resolution
 /// (resizing, transcription, PDF extraction) is handled by the agent
 /// via `run_with_attachments()`.
+#[allow(clippy::cognitive_complexity)]
 pub(super) async fn extract_attachments(
     bot: &BotApi,
     msg: &types::Message,

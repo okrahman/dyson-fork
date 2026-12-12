@@ -31,7 +31,7 @@ import {
   replaceStream, trackObjectUrl,
 } from '../store/sessions.js';
 import {
-  VIEW_IDS, keyboardInsetForVisualViewport, parseHash, buildHash,
+  VIEW_IDS, CYBER_VIEW_IDS, keyboardInsetForVisualViewport, parseHash, buildHash,
 } from './app-routing.js';
 import {
   RATING_EMOJI, setRating, streamCallbacks, hydrateTranscript, attachLiveStream,
@@ -45,6 +45,10 @@ const ArtefactsView = lazy(() =>
   import('./views-secondary.jsx').then(m => ({ default: m.ArtefactsView })));
 const AuditView = lazy(() =>
   import('./views-secondary.jsx').then(m => ({ default: m.AuditView })));
+const CyberWorkspace = lazy(() =>
+  import('../cyber/CyberWorkspace.jsx').then(m => ({ default: m.CyberWorkspace })));
+const ConversationFiling = lazy(() =>
+  import('../cyber/ConversationFiling.jsx').then(m => ({ default: m.ConversationFiling })));
 
 
 function App() {
@@ -61,12 +65,14 @@ function App() {
   const [artefactId, setArtefactId] = useState(initialRoute.artefactId);
   const [toolRef, setToolRef] = useState(initialRoute.toolRef);
   const [mindPath, setMindPath] = useState(initialRoute.mindPath);
+  const [cyberPath, setCyberPath] = useState(initialRoute.cyberPath || '');
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [showLeft, setShowLeft] = useState(false);
   const selectView = useCallback((v) => {
     setView(v);
     setArtefactId(null);
     setToolRef(null);
+    if (v !== 'cyber') setCyberPath('');
     setShowLeft(false);
     clearPendingArtefact();
   }, []);
@@ -90,6 +96,8 @@ function App() {
   const mind = useAppState(s => s.mind);
   const pendingArtefactId = useAppState(s => s.ui.pendingArtefactId);
   const agentName = useAppState(s => s.agentName);
+  const cyberEnabled = useAppState(s => s.cyberEnabled);
+  const agentLoaded = useAppState(s => s.agentLoaded);
   const activeSession = useSession(conv);
 
   const pickModel = useCallback(async (provider, modelName) => {
@@ -129,6 +137,15 @@ function App() {
     if (!conv && conversations.length > 0) setConv(conversations[0].id);
   }, [conv, conversations]);
 
+  // When a non-cyber Dyson loads with a `#/cyber` hash, fall back cleanly to
+  // conversations without ever fetching cyber chunks.
+  useEffect(() => {
+    if (agentLoaded && !cyberEnabled && view === 'cyber') {
+      setView('conv');
+      setCyberPath('');
+    }
+  }, [agentLoaded, cyberEnabled, view]);
+
   // state → URL.  setState is a no-op when unchanged so no loop with the
   // popstate/hashchange listener below.
   useEffect(() => {
@@ -137,9 +154,10 @@ function App() {
       artefactId: view === 'artefacts' ? artefactId : null,
       toolRef:    view === 'conv'      ? toolRef    : null,
       mindPath:   view === 'mind'      ? mindPath   : null,
+      cyberPath:  view === 'cyber'     ? cyberPath  : '',
     });
     if (window.location.hash !== target) window.history.pushState(null, '', target);
-  }, [view, conv, artefactId, toolRef, mindPath]);
+  }, [view, conv, artefactId, toolRef, mindPath, cyberPath]);
 
   useEffect(() => {
     const h = () => {
@@ -149,6 +167,7 @@ function App() {
       setArtefactId(r.artefactId || null);
       setToolRef(r.toolRef || null);
       setMindPath(r.mindPath || null);
+      setCyberPath(r.cyberPath || '');
       if (r.artefactId) requestOpenArtefact(r.artefactId);
     };
     window.addEventListener('popstate', h);
@@ -175,7 +194,11 @@ function App() {
       if (!(e.metaKey || e.ctrlKey)) return;
       if (/^[1-9]$/.test(e.key)) {
         const idx = Number(e.key) - 1;
-        if (idx < VIEW_IDS.length) { e.preventDefault(); selectView(VIEW_IDS[idx]); }
+        const activeViews = cyberEnabled ? CYBER_VIEW_IDS : VIEW_IDS;
+        if (cyberEnabled ? idx < activeViews.length : idx < VIEW_IDS.length) {
+          e.preventDefault();
+          selectView(activeViews[idx]);
+        }
       } else if (e.key === 'k') {
         e.preventDefault();
         newConversation();
@@ -186,7 +209,7 @@ function App() {
     };
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
-  }, [selectView, newConversation]);
+  }, [selectView, newConversation, cyberEnabled]);
 
   // iOS keyboard dodge.  On iOS the layout viewport is fixed when the
   // keyboard opens — only visualViewport shrinks — so a composer
@@ -263,7 +286,8 @@ function App() {
         onSelectModel={pickModel}
         onOpenMindFile={(path) => { setMindPath(path); selectView('mind'); }}
         onInsertSlash={insertSlashCommand}
-        slashCommands={slashCommands}/>
+        slashCommands={slashCommands}
+        cyberEnabled={cyberEnabled}/>
       {view === 'conv' && (
         <main className={bodyClass}>
           {showLeft && <div className="scrim" onClick={closeRails}/>}
@@ -298,6 +322,16 @@ function App() {
           <Suspense fallback={<div/>}><AuditView/></Suspense>
         </main>
       )}
+      {view === 'cyber' && cyberEnabled && (
+        <main className="body no-left no-right cyber-body">
+          <Suspense fallback={<div/>}>
+            <CyberWorkspace
+              path={cyberPath}
+              showSide={showLeft}
+              onHideSide={() => setShowLeft(false)}/>
+          </Suspense>
+        </main>
+      )}
     </div>
   );
 }
@@ -312,8 +346,16 @@ function ConversationView({ conv, setConv, toolRef, setToolRef }) {
   const tools = useAppState(s => s.tools);
   const conversations = useAppState(s => s.conversations);
   const agentName = useAppState(s => s.agentName);
+  const cyberEnabled = useAppState(s => s.cyberEnabled);
   const mcpServers = useAppState(s => s.skills?.mcp || []);
   const slashCommands = useAppState(s => s.commands);
+  const [convInvestigations, setConvInvestigations] = useState({});
+  const [draftInvestigation, setDraftInvestigation] = useState('');
+  const activeInvestigation = conv ? (convInvestigations[conv] || '') : draftInvestigation;
+  const setActiveInvestigation = useCallback((inv) => {
+    if (conv) setConvInvestigations(m => ({ ...m, [conv]: inv }));
+    else setDraftInvestigation(inv);
+  }, [conv]);
   const scrollRef = useRef(null);
   const pinnedToBottomRef = useRef(true);
   const [savedRun, setSavedRun] = useState(null);
@@ -503,12 +545,16 @@ function ConversationView({ conv, setConv, toolRef, setToolRef }) {
     // and the user's send-button click went nowhere — no fetch, no
     // visible feedback, indistinguishable from a frontend hang.
     let activeConv = conv;
+    const chosenInvestigation = cyberEnabled ? activeInvestigation : '';
     if (!activeConv) {
       try {
         const c = await client.createChat('New conversation');
         upsertConversation({ id: c.id, title: c.title, live: false, source: 'http' });
         setConv(c.id);
         activeConv = c.id;
+        if (chosenInvestigation) {
+          setConvInvestigations(m => ({ ...m, [c.id]: chosenInvestigation }));
+        }
       } catch (e) {
         console.warn('[dyson] auto-create chat failed', e);
         return;
@@ -550,6 +596,7 @@ function ConversationView({ conv, setConv, toolRef, setToolRef }) {
     const sendOptions = {
       ...(queued ? { queueMode } : {}),
       ...(nextRunModel ? { model: nextRunModel } : {}),
+      ...(chosenInvestigation ? { investigation: chosenInvestigation } : {}),
     };
     replaceStream(activeConv, client.send(
       activeConv,
@@ -653,7 +700,15 @@ function ConversationView({ conv, setConv, toolRef, setToolRef }) {
                     onCollapseAll={() => { mutate(closeAllPanels); if (typeof setToolRef === 'function') setToolRef(null); }}
                     onJump={() => session.liveToolRef && handleOpenTool(session.liveToolRef)}
                     onSend={sendMsg} onCancel={onCancel} autoFocusKey={empty ? conv : null}
-                    slashCommands={slashCommands}/>
+                    slashCommands={slashCommands}
+                    filing={cyberEnabled ? (
+                      <Suspense fallback={null}>
+                        <ConversationFiling
+                          conv={conv}
+                          value={activeInvestigation}
+                          onChange={setActiveInvestigation}/>
+                      </Suspense>
+                    ) : null}/>
     </div>
   );
 }
@@ -752,6 +807,7 @@ function ComposerDock({
   onCancel,
   autoFocusKey,
   slashCommands,
+  filing,
 }) {
   return (
     <div className="composer-dock">
@@ -779,6 +835,7 @@ function ComposerDock({
           nextRunModel={nextRunModel}
           onQueueModeChange={onQueueModeChange}
           slashCommands={slashCommands}/>
+        {filing}
         <div className="composer-hint">{blocked ? 'Resume or cancel the saved run before sending a new message.' : running ? 'Follow-ups are queued. Your agent will see them as it works.' : <>Enter to send <span>·</span> Shift + Enter for a new line</>}</div>
       </div>
     </div>

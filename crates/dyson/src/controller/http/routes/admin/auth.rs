@@ -51,11 +51,20 @@ pub(in crate::controller::http::routes) async fn authorize_configure(
         None => return Some(unauthorized(state)),
     };
 
-    // Resolve the hash file's path.  Living next to `workspace/`
-    // keeps it in the runtime's state directory — same spot dyson_home resolves to from
-    // `dyson swarm`'s DYSON_HOME env (default /var/lib/dyson).
+    // Resolve the hash file's path. In ordinary Dyson, workspace lives at
+    // `<dyson_home>/workspace`; in Cyber mode, workspace is `/workspace` while
+    // Dyson's control files (`dyson.json`, `configure_secret_hash`, `chats/`)
+    // stay under `DYSON_HOME` (`/var/lib/dyson`). Prefer `state.config_path`'s
+    // parent directory when available so `/workspace` never redirects control
+    // files to `/`.
     let snapshot = state.settings_snapshot();
-    let hash_dir = workspace_parent_dir(snapshot.workspace.connection_string.expose());
+    let hash_dir = state
+        .config_path
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .filter(|p| !p.as_os_str().is_empty() && *p != std::path::Path::new("/"))
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| workspace_parent_dir(snapshot.workspace.connection_string.expose()));
     let hash_path = hash_dir.join(CONFIGURE_HASH_FILENAME);
 
     let _guard = CONFIGURE_AUTH_LOCK
@@ -370,7 +379,10 @@ pub fn preseed_configure_hash(dyson_home: &Path) -> std::io::Result<bool> {
 /// `/var/lib/dyson` which matches `dyson swarm`'s default home.
 fn workspace_parent_dir(connection_string: &str) -> std::path::PathBuf {
     let p = std::path::PathBuf::from(connection_string);
-    if let Some(parent) = p.parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(parent) = p
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && *p != std::path::Path::new("/"))
+    {
         parent.to_path_buf()
     } else {
         std::path::PathBuf::from("/var/lib/dyson")

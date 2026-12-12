@@ -167,6 +167,7 @@ impl Tool for AstQueryTool {
         }
 
         let working_dir_canon = crate::tool::canonical_or_self(&ctx.working_dir);
+        let cyber_ws = ctx.cyber_workspace.clone();
 
         // CPU-bound: compile query + walk AST.
         let results = tokio::task::spawn_blocking(move || {
@@ -176,6 +177,7 @@ impl Tool for AstQueryTool {
                 &search_dir,
                 &working_dir_canon,
                 include_glob.as_deref(),
+                cyber_ws.as_deref(),
             )
         })
         .await
@@ -220,6 +222,7 @@ pub fn execute_query_string(
         search_dir,
         &working_dir_canon,
         include_glob,
+        None,
     ))
 }
 
@@ -230,6 +233,7 @@ fn run_query(
     search_dir: &std::path::Path,
     working_dir_canon: &std::path::Path,
     include_glob: Option<&str>,
+    cyber_ws: Option<&std::path::Path>,
 ) -> Vec<String> {
     let mut results = Vec::new();
     let mut total_bytes = 0usize;
@@ -248,6 +252,12 @@ fn run_query(
         let path = entry.path();
         if !path.is_file() {
             continue;
+        }
+        if let Some(ws) = cyber_ws {
+            let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            if crate::cyber::validate_cyber_read_path(ws, &canon).is_err() {
+                continue;
+            }
         }
 
         // Only process files whose extension maps to the requested language config.

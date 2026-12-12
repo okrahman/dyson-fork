@@ -136,6 +136,7 @@ impl Tool for HumanInputTool {
                 .ok_or_else(|| DysonError::tool(self.name(), "a run tool call is required"))?,
             question: question.into(),
             schema,
+            cyber_approval: None,
         });
         Ok(result)
     }

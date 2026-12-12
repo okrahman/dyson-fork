@@ -332,6 +332,9 @@ fn unknown_command_response_from_suggestions(command: &str, suggestions: Vec<Str
 }
 
 fn local_skill_commands(settings: &Settings) -> Vec<SlashCommandInfo> {
+    if settings.cyber.enabled {
+        return Vec::new();
+    }
     let Ok(workspace) = crate::workspace::create_workspace(&settings.workspace) else {
         return Vec::new();
     };

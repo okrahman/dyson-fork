@@ -356,6 +356,7 @@ impl ActivityRegistry {
         }
     }
 
+    #[allow(clippy::cognitive_complexity)]
     fn append_disk(&self, entry: &ActivityEntry) {
         let Some(dir) = self.data_dir.as_ref() else {
             return;

@@ -9,6 +9,7 @@ use dyson_harness::protocol::{RunEventKind, RunId, RunStatus};
 use dyson_persistence::ChatHistory;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub const RECORD: &str = "continuation";
 
@@ -76,6 +77,8 @@ pub struct RunCheckpoint {
 struct DispatchReceipt {
     call: ToolCall,
     result: Option<SavedResult>,
+    #[serde(default)]
+    yielded: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct SavedResult {
@@ -96,11 +99,15 @@ impl RunCheckpoint {
         if self.accepted_answer.is_some() {
             return None;
         }
-        Some(serde_json::json!({
+        let mut entry = serde_json::json!({
             "id":format!("durable-{}", super::task::digest(&format!("{}:{}:{}", chat, self.cursor.run_id.0, request.id))),
             "server":"Dyson", "message":request.question, "requestedSchema":request.schema,
             "conversation_id":chat,"run_id":self.cursor.run_id,"request_id":request.id
-        }))
+        });
+        if let Some(gate) = &request.cyber_approval {
+            entry["cyber_approval"] = serde_json::to_value(gate).unwrap_or_default();
+        }
+        Some(entry)
     }
 
     pub fn accept_answer(
@@ -171,6 +178,17 @@ impl RunCheckpoint {
                 if answer.action == HumanAction::Accept {
                     crate::tool::validate_tool_input(&request.schema, &answer.content)
                         .map_err(invalid)?;
+                    if let Some(gate) = &request.cyber_approval {
+                        let harnesses = dyson_cyber::tools::all();
+                        dyson_cyber::agent_tools::validate_approval_boundary(
+                            &harnesses,
+                            &gate.harness,
+                            &gate.target,
+                            &gate.host,
+                            &answer.content,
+                        )
+                        .map_err(invalid)?;
+                    }
                 }
                 Ok(())
             }
@@ -335,6 +353,9 @@ impl Agent {
         if receipt.call != *call {
             return Err(invalid("saved invocation does not match pending tool"));
         }
+        if receipt.yielded {
+            return Ok(None);
+        }
         if let Some(result) = receipt.result {
             return Ok(Some((
                 result.output,
@@ -380,7 +401,18 @@ impl Agent {
         backend.store.save_harness_record(
             &backend.chat_id,
             &self.receipt_key(call),
-            &serde_json::json!({"call":call,"result":result}),
+            &serde_json::json!({"call":call,"result":result,"yielded":false}),
+        )
+    }
+
+    pub(super) fn save_dispatch_yielded(&self, call: &ToolCall) -> Result<()> {
+        let Some(backend) = &self.history_backend else {
+            return Ok(());
+        };
+        backend.store.save_harness_record(
+            &backend.chat_id,
+            &self.receipt_key(call),
+            &serde_json::json!({"call":call,"result":null,"yielded":true}),
         )
     }
 
@@ -446,25 +478,71 @@ impl Agent {
             "pause-request",
             &serde_json::json!({}),
         )?;
+        let cyber_gate = match &record.cursor.state {
+            RunState::WaitingForInput { request } => request.cyber_approval.clone(),
+            _ => None,
+        };
+        let store_for_cyber = Arc::clone(&backend.store);
+        let chat_for_cyber = backend.chat_id.clone();
         self.continuation = Some(record);
         self.last_run_status = RunStatus::Partial;
         if let Some(answer) = answer {
             let declined = answer.action != HumanAction::Accept;
-            self.conversation.messages.push(Message::tool_result(
-                &answer.request_id,
-                &serde_json::to_string(&answer)?,
-                answer.action != HumanAction::Accept,
-            ));
-            self.transition(Transition::Answer(answer.request_id))?;
-            if declined {
-                let pending = self
-                    .continuation
-                    .as_ref()
-                    .map(|r| r.cursor.pending.clone())
-                    .unwrap_or_default();
-                for call in pending {
-                    self.conversation.messages.push(Message::tool_result(&call.id, "Not executed: the user declined or cancelled the preceding request. Reconsider the plan using their response.", true));
-                    self.transition(Transition::Observed(call.id))?;
+            if let Some(gate) = cyber_gate {
+                if !declined {
+                    let harnesses = dyson_cyber::tools::all();
+                    let normalized = dyson_cyber::agent_tools::validate_approval_boundary(
+                        &harnesses,
+                        &gate.harness,
+                        &gate.target,
+                        &gate.host,
+                        &answer.content,
+                    )
+                    .map_err(invalid)?;
+                    let runtime = self.cyber_runtime.as_ref().ok_or_else(|| {
+                        invalid("cyber runtime is required to resume a live-target approval")
+                    })?;
+                    runtime.record_boundary(
+                        &chat_for_cyber,
+                        &gate.host,
+                        normalized,
+                        Some(store_for_cyber.as_ref()),
+                    );
+                    self.transition(Transition::Reexecute(answer.request_id))?;
+                } else {
+                    self.conversation.messages.push(Message::tool_result(
+                        &answer.request_id,
+                        &format!("The operator declined to authorize {}.", gate.host),
+                        true,
+                    ));
+                    self.transition(Transition::Answer(answer.request_id))?;
+                    let pending = self
+                        .continuation
+                        .as_ref()
+                        .map(|r| r.cursor.pending.clone())
+                        .unwrap_or_default();
+                    for call in pending {
+                        self.conversation.messages.push(Message::tool_result(&call.id, "Not executed: the user declined or cancelled the preceding request. Reconsider the plan using their response.", true));
+                        self.transition(Transition::Observed(call.id))?;
+                    }
+                }
+            } else {
+                self.conversation.messages.push(Message::tool_result(
+                    &answer.request_id,
+                    &serde_json::to_string(&answer)?,
+                    declined,
+                ));
+                self.transition(Transition::Answer(answer.request_id))?;
+                if declined {
+                    let pending = self
+                        .continuation
+                        .as_ref()
+                        .map(|r| r.cursor.pending.clone())
+                        .unwrap_or_default();
+                    for call in pending {
+                        self.conversation.messages.push(Message::tool_result(&call.id, "Not executed: the user declined or cancelled the preceding request. Reconsider the plan using their response.", true));
+                        self.transition(Transition::Observed(call.id))?;
+                    }
                 }
             }
         } else {

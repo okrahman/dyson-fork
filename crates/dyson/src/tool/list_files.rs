@@ -49,6 +49,17 @@ impl Tool for ListFilesTool {
     async fn run(&self, input: &serde_json::Value, ctx: &ToolContext) -> Result<ToolOutput> {
         let pattern = crate::tool::required_str(input, "pattern", "list_files")?;
 
+        if ctx.cyber_workspace.is_some()
+            && (pattern.starts_with('/')
+                || std::path::Path::new(pattern)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir)))
+        {
+            return Ok(ToolOutput::error(
+                "cyber workspace confinement: glob pattern cannot be absolute or contain '..'",
+            ));
+        }
+
         let base_dir = match input["path"].as_str() {
             Some(sub) => match ctx.resolve_path(sub) {
                 Ok(p) => p.into_path_buf(),
@@ -84,6 +95,12 @@ impl Tool for ListFilesTool {
             }
             match entry {
                 Ok(path) => {
+                    if let Some(ws) = &ctx.cyber_workspace {
+                        let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+                        if crate::cyber::validate_cyber_read_path(ws, &canon).is_err() {
+                            continue;
+                        }
+                    }
                     // Make path relative to working dir without a per-file
                     // canonicalize() syscall.
                     let rel = path

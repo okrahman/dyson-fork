@@ -1,0 +1,852 @@
+/* Cyber workspace & approval styles, ported from Glitch's UI and strictly
+ * scoped under `.cyber-scope` so ordinary Dyson views are never restyled. */
+
+.cyber-scope {
+  --glitch-tear: #ff3b4e;
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 20px;
+  --s-6: 24px;
+  --s-7: 32px;
+  --s-8: 48px;
+  --sev-critical: var(--danger);
+  --sev-high: #fb923c;
+  --sev-medium: var(--warn);
+  --sev-low: var(--accent);
+  --sev-info: var(--fg-faint);
+  color: var(--fg);
+  font-family: var(--sans);
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+
+:root[data-theme="light"] .cyber-scope { --sev-high: #c2410c; --sev-medium: #a16207; }
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .cyber-scope { --sev-high: #c2410c; --sev-medium: #a16207; }
+}
+
+.cyber-scope *, .cyber-scope *::before, .cyber-scope *::after { box-sizing: border-box; }
+.cyber-scope a { color: var(--accent); }
+.cyber-scope code, .cyber-scope kbd, .cyber-scope pre, .cyber-scope .glitch-mono { font-family: var(--mono); }
+.cyber-scope .muted { color: var(--fg-muted); }
+.cyber-scope .small { font-size: 12px; }
+.cyber-scope .glitch-quiet { margin: 0; color: var(--fg-muted); font-size: 13.5px; }
+.cyber-scope .glitch-wrap { overflow-wrap: anywhere; }
+.cyber-scope .glitch-visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.cyber-scope .glitch-arrow { display: inline-block; transition: transform 140ms ease-out; }
+.cyber-scope a:hover > .glitch-arrow, .cyber-scope a:focus-visible > .glitch-arrow { transform: translateX(3px); }
+
+/* Controls (scoped to Cyber views) */
+
+.cyber-scope .btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  min-height: var(--control-height); margin: 0; padding: 8px 14px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg-1); color: var(--fg);
+  font: inherit; font-size: 13px; font-weight: 590; line-height: 1.2;
+  text-decoration: none; cursor: pointer; white-space: nowrap;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+.cyber-scope .btn:hover:not(:disabled) { border-color: color-mix(in srgb, var(--fg-faint) 65%, var(--border)); background: var(--bg-2); }
+.cyber-scope .btn-sm { min-height: 30px; padding: 5px 10px; font-size: 12px; }
+.cyber-scope .btn-primary { border-color: var(--accent); background: var(--accent); color: var(--accent-fg); }
+.cyber-scope .btn-primary:hover:not(:disabled) { border-color: color-mix(in srgb, var(--accent) 84%, var(--fg)); background: color-mix(in srgb, var(--accent) 84%, var(--fg)); }
+.cyber-scope .btn-ghost { background: transparent; }
+.cyber-scope .btn-danger { border-color: var(--danger); background: var(--danger); color: var(--on-solid); }
+.cyber-scope .btn-ghost-danger { color: var(--danger); background: transparent; }
+.cyber-scope .btn:disabled { cursor: not-allowed; opacity: .45; }
+.cyber-scope :where(button, a[href], input, select, textarea, pre):focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 72%, transparent); outline-offset: 2px; }
+.cyber-scope input, .cyber-scope select, .cyber-scope textarea {
+  width: 100%; min-height: var(--control-height); margin: 0; padding: 8px 11px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg); color: var(--fg); font: inherit; font-size: 13px; line-height: 1.4;
+}
+.cyber-scope input:focus, .cyber-scope select:focus, .cyber-scope textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); outline: none; }
+.cyber-scope input::placeholder, .cyber-scope textarea::placeholder { color: var(--fg-faint); }
+.cyber-scope textarea { resize: vertical; }
+
+/* Cards */
+
+.cyber-scope .glitch-card { border: 1px solid var(--border); border-radius: calc(var(--radius) + 4px); background: var(--bg-1); box-shadow: var(--shadow-1); }
+
+/* Severity scale */
+
+.cyber-scope .sev-critical { --sev: var(--sev-critical); }
+.cyber-scope .sev-high { --sev: var(--sev-high); }
+.cyber-scope .sev-medium { --sev: var(--sev-medium); }
+.cyber-scope .sev-low { --sev: var(--sev-low); }
+.cyber-scope .sev-info { --sev: var(--sev-info); }
+.cyber-scope .glitch-sev {
+  display: inline-flex; flex: none; align-items: center; justify-content: center; min-width: 66px; padding: 3px 8px;
+  border: 1px solid color-mix(in srgb, var(--sev) 45%, transparent); border-radius: 999px;
+  background: color-mix(in srgb, var(--sev) 14%, transparent); color: color-mix(in srgb, var(--sev) 82%, var(--fg));
+  font: 700 10.5px/1.3 var(--mono); letter-spacing: .04em; text-transform: uppercase;
+}
+.cyber-scope .glitch-icon { flex: none; width: 15px; height: 15px; }
+.cyber-scope .btn-icon { width: var(--control-height); padding: 0; }
+.cyber-scope .btn kbd { margin-left: 4px; padding: 1px 5px; border-radius: 4px; background: color-mix(in srgb, currentColor 16%, transparent); font: 600 10.5px/1.4 var(--mono); opacity: .8; }
+.cyber-scope .btn:disabled kbd { display: none; }
+.cyber-scope .tool-mark { display: block; flex: none; background-color: currentColor; -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; -webkit-mask-position: center; mask-position: center; }
+.cyber-scope .strix-mark { -webkit-mask-size: 200% 200%; mask-size: 200% 200%; }
+.cyber-scope svg.tool-mark { background: none; }
+
+/* Status tones & pips */
+
+.cyber-scope .tone-ok { --tone: var(--ok); }
+.cyber-scope .tone-warn { --tone: var(--warn); }
+.cyber-scope .tone-danger { --tone: var(--danger); }
+.cyber-scope .tone-accent { --tone: var(--accent); }
+.cyber-scope .tone-neutral { --tone: var(--fg-faint); }
+.cyber-scope small .tone-ok,
+.cyber-scope small .tone-warn,
+.cyber-scope small .tone-danger,
+.cyber-scope small .tone-accent { color: var(--tone); }
+.cyber-scope .glitch-pip { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--tone, var(--fg-faint)); }
+.cyber-scope .glitch-pip.pulse { animation: cyber-pulse 2.4s ease-in-out infinite; }
+@keyframes cyber-pulse { 50% { opacity: .35; } }
+
+.cyber-scope .glitch-live { position: relative; display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--tone, var(--accent)); }
+.cyber-scope .glitch-live::after {
+  content: ''; position: absolute; top: 3px; left: -2px; width: 11px; height: 1px;
+  background: var(--glitch-tear); transform: translateX(2px); opacity: .9;
+  animation: cyber-pulse 2.4s ease-in-out infinite;
+}
+.cyber-scope .glitch-live.tone-warn::after { display: none; }
+
+/* Disclosures */
+
+.cyber-scope .glitch-disclosure summary { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; color: var(--fg-muted); font-size: 12px; font-weight: 600; cursor: pointer; list-style: none; }
+.cyber-scope .glitch-disclosure summary::-webkit-details-marker { display: none; }
+.cyber-scope .glitch-disclosure summary::before { content: ''; width: 6px; height: 6px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform 140ms ease-out; }
+.cyber-scope .glitch-disclosure[open] summary::before { transform: rotate(45deg); }
+.cyber-scope .glitch-disclosure summary:hover { color: var(--fg); }
+
+/* Markdown reports (runs/Markdown.jsx) */
+
+.cyber-scope .glitch-md { max-width: 92ch; padding: 22px 28px 40px; color: var(--fg); font-size: 14px; line-height: 1.7; overflow-wrap: anywhere; }
+.cyber-scope .glitch-md > :first-child { margin-top: 0; }
+.cyber-scope .glitch-md h1, .cyber-scope .glitch-md h2, .cyber-scope .glitch-md h3, .cyber-scope .glitch-md h4 { margin: 1.6em 0 .55em; line-height: 1.3; letter-spacing: -.01em; }
+.cyber-scope .glitch-md h1 { font-size: 22px; }
+.cyber-scope .glitch-md h2 { padding-bottom: 6px; border-bottom: 1px solid var(--border); font-size: 18px; }
+.cyber-scope .glitch-md h3 { font-size: 15.5px; }
+.cyber-scope .glitch-md h4 { font-size: 14px; }
+.cyber-scope .glitch-md p, .cyber-scope .glitch-md ul, .cyber-scope .glitch-md ol, .cyber-scope .glitch-md blockquote, .cyber-scope .glitch-md table, .cyber-scope .glitch-md pre { margin: 0 0 1em; }
+.cyber-scope .glitch-md ul, .cyber-scope .glitch-md ol { padding-left: 1.5em; }
+.cyber-scope .glitch-md li + li { margin-top: .25em; }
+.cyber-scope .glitch-md a { color: var(--accent); }
+.cyber-scope .glitch-md code { padding: 1px 5px; border-radius: 4px; background: var(--bg-2); font: .9em var(--mono); }
+.cyber-scope .glitch-md pre { padding: 12px 14px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-1); white-space: pre; }
+.cyber-scope .glitch-md pre code { padding: 0; background: none; font-size: 12.5px; }
+.cyber-scope .glitch-md blockquote { padding-left: 12px; border-left: 3px solid var(--border); color: var(--fg-muted); }
+.cyber-scope .glitch-md table { display: block; max-width: 100%; overflow: auto; border-collapse: collapse; font-size: 13px; }
+.cyber-scope .glitch-md th, .cyber-scope .glitch-md td { padding: 6px 10px; border: 1px solid var(--border); text-align: left; vertical-align: top; overflow-wrap: break-word; }
+.cyber-scope .glitch-md th { background: var(--bg-1); }
+.cyber-scope .glitch-md hr { margin: 1.5em 0; border: 0; border-top: 1px solid var(--border); }
+.cyber-scope .glitch-md-img { color: var(--fg-faint); font-style: italic; }
+
+/* Workspace shell inside Dyson's main body */
+
+.cyber-body {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+}
+
+.cyber-scope.glitch-shell {
+  position: relative;
+  display: grid;
+  grid-template-columns: 264px minmax(0, 1fr);
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cyber-scope .cyber-scrim {
+  display: none;
+}
+
+.cyber-scope .glitch-sidebar {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  padding: var(--s-4) var(--s-3) var(--s-3);
+  border-right: 1px solid var(--border);
+  background: var(--bg-1);
+}
+.cyber-scope .glitch-nav { display: flex; flex: 1; flex-direction: column; gap: var(--s-5); min-height: 0; margin: 0 calc(-1 * var(--s-3)); padding: 0 var(--s-3) var(--s-4); overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+.cyber-scope .glitch-nav ul { display: flex; flex-direction: column; gap: 1px; margin: 0; padding: 0; list-style: none; }
+.cyber-scope .glitch-nav-group { display: flex; flex-direction: column; }
+.cyber-scope .glitch-nav-label { padding: 0 10px var(--s-2); color: var(--fg-faint); font: 700 10px/1.2 var(--mono); letter-spacing: .1em; text-transform: uppercase; }
+.cyber-scope .glitch-nav ul a {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 38px;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  color: var(--fg-muted);
+  font-size: 13.5px;
+  font-weight: 540;
+  text-decoration: none;
+  transition: background 140ms ease-out, color 140ms ease-out;
+}
+.cyber-scope .glitch-nav ul a svg, .cyber-scope .glitch-nav ul a .tool-mark { flex: none; width: 16px; height: 16px; color: var(--fg-faint); }
+.cyber-scope .glitch-nav ul a:hover { background: var(--bg-2); color: var(--fg); }
+.cyber-scope .glitch-nav ul a.active { background: color-mix(in srgb, var(--accent) 9%, transparent); color: var(--fg); }
+.cyber-scope .glitch-nav ul a.active svg, .cyber-scope .glitch-nav ul a.active .tool-mark { color: var(--accent); }
+.cyber-scope .glitch-nav ul a.active::before {
+  content: ''; position: absolute; top: 9px; bottom: 9px; left: calc(-1 * var(--s-3)); width: 2px;
+  background: linear-gradient(var(--accent) 0 44%, transparent 44% 56%, var(--accent) 56%);
+}
+.cyber-scope .glitch-nav ul a.active::after {
+  content: ''; position: absolute; top: calc(50% - 1.5px); left: calc(-1 * var(--s-3) + 2px); width: 2px; height: 3px;
+  background: var(--glitch-tear);
+}
+.cyber-scope .glitch-nav-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cyber-scope .glitch-nav-count { color: var(--fg-faint); font: 600 11px var(--mono); }
+.cyber-scope .glitch-nav-empty { padding: 2px 10px; color: var(--fg-faint); font-size: 12px; }
+
+.cyber-scope .glitch-sidebar-foot { display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 10px 12px; border: 1px solid var(--border); border-radius: calc(var(--radius) + 2px); background: var(--bg); color: var(--fg); text-decoration: none; }
+.cyber-scope .glitch-sidebar-foot > span:last-child { min-width: 0; }
+.cyber-scope .glitch-sidebar-foot strong { display: block; font-size: 12.5px; font-weight: 620; }
+.cyber-scope .glitch-sidebar-foot small { display: block; margin-top: 2px; overflow: hidden; color: var(--fg-faint); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.cyber-scope .glitch-vm-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 16%, transparent); }
+.cyber-scope .glitch-sidebar-foot.is-live { border-color: color-mix(in srgb, var(--tone) 45%, var(--border)); transition: background 140ms ease-out; }
+.cyber-scope .glitch-sidebar-foot.is-live:hover { background: var(--bg-2); }
+.cyber-scope .glitch-sidebar-foot.is-live .glitch-vm-dot { background: var(--tone); box-shadow: 0 0 0 4px color-mix(in srgb, var(--tone) 18%, transparent); animation: cyber-pulse 2.4s ease-in-out infinite; }
+
+.cyber-scope .glitch-main {
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--s-6) clamp(var(--s-4), 3.4vw, 44px) var(--s-8);
+}
+
+.cyber-scope .glitch-toast { position: fixed; bottom: 22px; left: 50%; z-index: 200; display: flex; align-items: center; gap: var(--s-3); max-width: calc(100vw - 32px); padding: 10px 10px 10px 16px; transform: translateX(-50%); border: 1px solid color-mix(in srgb, var(--danger) 50%, var(--border)); border-radius: calc(var(--radius) + 2px); background: var(--bg-1); color: var(--fg); box-shadow: var(--shadow-3); font-size: 13px; }
+.cyber-scope .glitch-toast button { min-width: 32px; min-height: 32px; border: 0; background: none; color: var(--fg-muted); font-size: 20px; line-height: 1; cursor: pointer; }
+
+/* Rows (used in Runs and Ledger lists) */
+
+.cyber-scope .glitch-rows { display: flex; flex-direction: column; margin: var(--s-1) calc(-1 * var(--s-3)) 0; padding: 0; list-style: none; }
+.cyber-scope .glitch-rows a { display: flex; align-items: flex-start; gap: 11px; min-height: 40px; padding: 9px var(--s-3); border-radius: var(--radius); color: var(--fg); text-decoration: none; transition: background 140ms ease-out; }
+.cyber-scope .glitch-rows a:hover { background: var(--bg-1); }
+.cyber-scope .glitch-rows .glitch-pip { margin-top: 6px; }
+.cyber-scope .glitch-row-text { display: flex; flex: 1; flex-direction: column; gap: 3px; min-width: 0; }
+.cyber-scope .glitch-row-text strong { overflow: hidden; font-size: 13.5px; font-weight: 560; text-overflow: ellipsis; white-space: nowrap; }
+.cyber-scope .glitch-row-text strong.glitch-mono { font-size: 12.5px; }
+.cyber-scope .glitch-row-text small { display: flex; flex-wrap: wrap; gap: 0 6px; color: var(--fg-faint); font-size: 12px; }
+.cyber-scope .glitch-row-text small > span + span::before { content: '·'; margin-right: 6px; }
+.cyber-scope .glitch-row-tool { display: inline-flex; align-items: center; gap: 4px; }
+.cyber-scope .glitch-by-glitch { color: var(--accent); }
+
+/* Live-target approval modal (inside Dyson's ElicitationModal) */
+
+.cyber-approval-modal {
+  width: min(600px, calc(100vw - 32px));
+  max-height: 88vh;
+  overflow-y: auto;
+}
+.cyber-scope .glitch-approval { display: flex; flex-direction: column; gap: var(--s-4); padding: var(--s-4); border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); }
+.cyber-scope .glitch-approval-head h3 { margin: 0; font-size: 15px; font-weight: 650; }
+.cyber-scope .glitch-approval-head h3 code { font-size: 14px; }
+.cyber-scope .glitch-approval-head p { margin: 6px 0 0; color: var(--fg-muted); font-size: 13px; line-height: 1.5; }
+.cyber-scope .glitch-approval-head p code { color: var(--fg); font-size: 12.5px; }
+.cyber-scope .cyber-approval-msg { color: var(--fg); }
+.cyber-scope .glitch-approval-scope { margin: 0; padding: 10px 12px; border-left: 2px solid var(--warn); background: color-mix(in srgb, var(--warn) 7%, transparent); color: var(--fg); font-size: 13px; line-height: 1.5; }
+.cyber-scope .glitch-approval-scope code { font-size: 12.5px; }
+.cyber-scope .glitch-approval-actions { display: flex; flex-wrap: wrap; gap: var(--s-2); }
+.cyber-scope .glitch-approval-actions .btn { min-height: 40px; }
+
+/* Conversation filing bar beneath Dyson's composer */
+
+.cyber-scope.cyber-conv-filing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 6px;
+  padding: 4px 2px 0;
+  font-size: 12px;
+}
+.cyber-scope .cyber-conv-filing-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg-muted);
+  font-weight: 560;
+}
+.cyber-scope .cyber-conv-filing-label select {
+  width: auto;
+  min-width: 180px;
+  max-width: 300px;
+  min-height: 28px;
+  padding: 3px 28px 3px 9px;
+  font-size: 12px;
+}
+.cyber-scope .cyber-conv-filing-err {
+  color: var(--danger);
+  font-size: 12px;
+}
+
+/* Tool pages */
+
+.cyber-scope .glitch-tests { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 18px; align-items: start; }
+.cyber-scope .glitch-tests-side { position: sticky; top: 0; display: flex; flex-direction: column; max-height: calc(100dvh - 120px); overflow: hidden; }
+.cyber-scope .glitch-side-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 12px 12px 16px; border-bottom: 1px solid var(--border); }
+.cyber-scope .glitch-side-head > span { color: var(--fg); font-size: 13px; font-weight: 650; }
+.cyber-scope .glitch-side-head em { margin-left: 4px; color: var(--fg-faint); font: 600 11.5px var(--mono); font-style: normal; }
+.cyber-scope .glitch-side-head .btn { gap: 5px; }
+.cyber-scope .glitch-side-note { margin: 0; padding: 9px 16px; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--accent) 7%, transparent); color: var(--fg-muted); font-size: 11.5px; line-height: 1.45; }
+.cyber-scope .glitch-run-list { flex: 1; margin: 0; padding: 6px; overflow: auto; list-style: none; }
+.cyber-scope .glitch-run-list button {
+  display: flex; align-items: flex-start; gap: 11px; width: 100%; padding: 10px; border: 0; border-radius: var(--radius);
+  background: transparent; color: var(--fg-muted); text-align: left; font: inherit; cursor: pointer;
+}
+.cyber-scope .glitch-run-list button:hover { background: var(--bg-2); color: var(--fg); }
+.cyber-scope .glitch-run-list button.active { background: color-mix(in srgb, var(--accent) 11%, transparent); color: var(--fg); box-shadow: inset 2px 0 0 var(--accent); }
+.cyber-scope .glitch-run-list .glitch-pip { margin-top: 5px; }
+.cyber-scope .glitch-run-row { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.cyber-scope .glitch-run-row strong { overflow: hidden; font-size: 13px; font-weight: 580; text-overflow: ellipsis; white-space: nowrap; }
+.cyber-scope .glitch-run-row small { display: flex; flex-wrap: wrap; gap: 0 6px; color: var(--fg-faint); font-size: 11.5px; }
+.cyber-scope .glitch-run-row small span + span::before { content: '·'; margin-right: 6px; }
+
+.cyber-scope .glitch-tests-main { min-width: 0; overflow: hidden; }
+.cyber-scope .glitch-tests-main > .ui-empty { min-height: 420px; }
+.cyber-scope .glitch-empty { display: grid; place-items: center; min-height: 420px; }
+
+/* First run */
+
+.cyber-scope .glitch-first { display: grid; grid-template-columns: minmax(0, 440px) minmax(0, 1fr); gap: 28px; align-items: start; }
+.cyber-scope .glitch-first-form { padding: 22px; }
+.cyber-scope .glitch-first-copy { padding: 12px 4px; }
+.cyber-scope .glitch-first-copy h2 { margin: 0 0 10px; font-size: 22px; font-weight: 660; letter-spacing: -.02em; }
+.cyber-scope .glitch-first-copy p { max-width: 52ch; margin: 0 0 20px; color: var(--fg-muted); line-height: 1.6; }
+.cyber-scope .glitch-first-copy ul { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.cyber-scope .glitch-first-copy li { display: flex; align-items: center; gap: 12px; color: var(--fg-muted); font-size: 13px; }
+.cyber-scope .glitch-first-copy .glitch-sev { min-width: 84px; }
+
+/* Forms */
+
+.cyber-scope .glitch-form { display: flex; flex-direction: column; gap: 18px; }
+.cyber-scope .glitch-field { display: flex; flex-direction: column; gap: 7px; color: var(--fg); font-size: 12.5px; font-weight: 600; }
+.cyber-scope .glitch-field small, .cyber-scope .glitch-form > small { color: var(--fg-faint); font-size: 11.5px; font-weight: 400; line-height: 1.45; }
+.cyber-scope .glitch-field-row { display: flex; justify-content: space-between; }
+.cyber-scope .glitch-field-row em { color: var(--fg-faint); font-style: normal; font-weight: 400; }
+.cyber-scope .glitch-seg { display: flex; }
+.cyber-scope .glitch-seg button { flex: 1; justify-content: center; padding: 6px 10px; }
+.cyber-scope .glitch-start { width: 100%; min-height: 40px; font-size: 13.5px; }
+.cyber-scope .glitch-footnote { text-align: center; }
+.cyber-scope .glitch-engagement { display: flex; flex-direction: column; gap: 14px; min-width: 0; margin: 0; padding: 15px; border: 1px solid var(--border); border-radius: var(--radius); }
+.cyber-scope .glitch-engagement legend { padding: 0 5px; color: var(--fg); font-size: 13px; font-weight: 650; }
+.cyber-scope .glitch-boundary-host { margin: 0; color: var(--fg-muted); font-size: 12.5px; font-weight: 400; line-height: 1.5; }
+.cyber-scope .glitch-boundary-host code { color: var(--fg); font-size: 12.5px; }
+.cyber-scope .glitch-boundary-summary { display: flex; flex-direction: column; gap: 10px; }
+.cyber-scope .glitch-boundary-from { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--fg-muted); font-size: 12px; font-weight: 400; }
+.cyber-scope .glitch-boundary-summary dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; margin: 0; font-size: 12.5px; font-weight: 400; }
+.cyber-scope .glitch-boundary-summary dt { color: var(--fg-faint); }
+.cyber-scope .glitch-boundary-summary dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.glitch-compose-scrim { align-items: flex-start; padding: 8vh 16px 16px; backdrop-filter: blur(2px); }
+.modal.cyber-scope.glitch-compose { width: min(520px, 100%); max-height: 84vh; overflow-y: auto; border-radius: calc(var(--radius) + 6px); box-shadow: var(--shadow-3); }
+.cyber-scope .glitch-compose-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 16px 0 22px; }
+.cyber-scope .glitch-compose-head h2 { min-width: 0; margin: 0; overflow: hidden; font-size: 16px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.cyber-scope .glitch-compose-head .btn { font-size: 20px; }
+.cyber-scope.glitch-compose .glitch-form,
+.cyber-scope .glitch-compose .glitch-form { padding: 18px 22px 22px; }
+
+.cyber-scope .glitch-inline { display: flex; gap: 8px; }
+.cyber-scope .glitch-inline input { flex: 1; min-width: 0; }
+.cyber-scope .glitch-check.tone-ok { color: var(--ok); }
+.cyber-scope .glitch-check.tone-danger { color: var(--danger); }
+
+.cyber-scope .glitch-boundary { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.cyber-scope .glitch-boundary .glitch-footnote { margin: 0; color: var(--fg-muted); font-size: 12px; line-height: 1.5; text-align: left; }
+.cyber-scope .glitch-field-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-3); }
+.cyber-scope .glitch-check-row { display: flex; align-items: flex-start; gap: 10px; min-height: 40px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-1); color: var(--fg); font-size: 13px; font-weight: 560; line-height: 1.45; cursor: pointer; }
+.cyber-scope .glitch-check-row:has(input:checked) { border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); }
+.cyber-scope .glitch-check-row input { flex: none; width: 16px; height: 16px; min-height: 16px; margin: 1px 0 0; padding: 0; accent-color: var(--accent); }
+
+.cyber-scope .glitch-tool-title { display: inline-flex; align-items: center; gap: 12px; }
+.cyber-scope .glitch-tool-title .tool-mark { color: var(--fg); }
+.cyber-scope .glitch-hand-note { flex-basis: 100%; margin: 0; color: var(--fg-faint); font-size: 12px; }
+.cyber-scope .glitch-hand-note a { font-weight: 600; text-decoration: none; }
+
+/* Report run picker */
+
+.cyber-scope .glitch-report-runs { display: flex; flex-direction: column; max-height: 320px; margin: 0; padding: 2px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius); list-style: none; }
+.cyber-scope .glitch-report-runs label { display: flex; align-items: center; gap: 10px; padding: 7px 9px; border-radius: var(--radius); cursor: pointer; }
+.cyber-scope .glitch-report-runs label:hover, .cyber-scope .glitch-report-runs label.checked { background: var(--bg-1); }
+.cyber-scope .glitch-report-runs input { flex: none; width: auto; min-height: 0; margin: 0; }
+.cyber-scope .glitch-report-counts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+.cyber-scope .glitch-report-counts .glitch-sev { min-width: 0; }
+
+/* Runs */
+
+.cyber-scope .glitch-run-view { display: flex; flex-direction: column; min-width: 0; }
+.cyber-scope .glitch-run-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 14px 20px; padding: 20px 22px 14px; }
+.cyber-scope .glitch-run-title { flex: 1 1 300px; min-width: 0; }
+.cyber-scope .glitch-run-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; color: var(--fg-faint); font: 500 11.5px var(--mono); }
+.cyber-scope .glitch-run-meta > span:not(:first-child)::before, .cyber-scope .glitch-run-meta code::before { content: '·'; margin-right: 10px; }
+.cyber-scope .glitch-run-meta code { font-size: 11.5px; }
+.cyber-scope .glitch-run-title h2 { margin: 12px 0 0; font-size: 21px; font-weight: 660; letter-spacing: -.02em; line-height: 1.3; overflow-wrap: anywhere; }
+.cyber-scope .glitch-run-title p { display: flex; flex-wrap: wrap; gap: 0 14px; margin: 6px 0 0; color: var(--fg-muted); font-size: 12.5px; }
+.cyber-scope .glitch-run-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.cyber-scope .glitch-run-instruction { max-height: 6em; margin: 0 22px 14px; padding: 9px 12px; overflow: auto; border-left: 2px solid var(--accent); border-radius: 0 var(--radius) var(--radius) 0; background: var(--bg-2); color: var(--fg-muted); font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cyber-scope .glitch-run-boundary { margin: 0 22px 14px; color: var(--fg-muted); font-size: 12px; }
+.cyber-scope .glitch-run-boundary summary { cursor: pointer; color: var(--fg); font-weight: 600; }
+.cyber-scope .glitch-run-boundary dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; padding: 10px 0; }
+.cyber-scope .glitch-run-boundary dt { color: var(--fg-faint); }
+.cyber-scope .glitch-run-boundary dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cyber-scope .glitch-run-boundary .glitch-md { padding: 10px 0 0; font-size: 12.5px; }
+.cyber-scope .glitch-run-boundary .glitch-md > :last-child { margin-bottom: 0; }
+
+.cyber-scope .glitch-outcome { --tone: var(--fg-faint); display: flex; flex-direction: column; gap: 6px; margin: 0 22px 14px; padding: 11px 14px; border: 1px solid color-mix(in srgb, var(--tone) 40%, var(--border)); border-radius: var(--radius); background: color-mix(in srgb, var(--tone) 8%, transparent); font-size: 13px; }
+.cyber-scope .glitch-outcome code { color: var(--fg-muted); font-size: 12px; overflow-wrap: anywhere; }
+.cyber-scope .glitch-outcome.tone-ok { --tone: var(--ok); }
+.cyber-scope .glitch-outcome.tone-warn { --tone: var(--warn); }
+.cyber-scope .glitch-outcome.tone-danger { --tone: var(--danger); }
+
+.cyber-scope .glitch-summary { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "total counts" "bar bar"; gap: 12px 24px; align-items: center; margin: 0 22px 16px; padding: 14px 16px; border: 1px solid var(--border); border-radius: calc(var(--radius) + 2px); background: var(--bg); }
+.cyber-scope .glitch-summary-total { grid-area: total; display: flex; align-items: baseline; gap: 8px; }
+.cyber-scope .glitch-summary-total strong { font-size: 30px; font-weight: 700; letter-spacing: -.03em; line-height: 1; }
+.cyber-scope .glitch-summary-total span { color: var(--fg-muted); font-size: 13px; }
+.cyber-scope .glitch-summary-total small { color: var(--fg-faint); font-size: 12px; }
+.cyber-scope .glitch-summary-bar { grid-area: bar; display: flex; gap: 3px; height: 6px; }
+.cyber-scope .glitch-summary-bar i { flex: 1 1 0; min-width: 6px; border-radius: 3px; background: var(--sev); }
+.cyber-scope .glitch-summary-bar i.sev-none { background: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+.cyber-scope .glitch-summary-counts { grid-area: counts; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.cyber-scope .glitch-count { display: flex; align-items: baseline; gap: 6px; padding: 5px 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-1); color: var(--fg-muted); font: inherit; font-size: 12px; cursor: pointer; }
+.cyber-scope .glitch-count strong { color: var(--sev); font: 700 15px var(--mono); }
+.cyber-scope .glitch-count:hover:not(:disabled) { border-color: color-mix(in srgb, var(--sev) 55%, var(--border)); color: var(--fg); }
+.cyber-scope .glitch-count:disabled { cursor: default; opacity: .45; }
+.cyber-scope .glitch-count:disabled strong { color: var(--fg-faint); }
+
+.cyber-scope .glitch-tabs { display: flex; gap: 2px; padding: 0 14px; overflow-x: auto; border-bottom: 1px solid var(--border); scrollbar-width: none; }
+.cyber-scope .glitch-tabs button { position: relative; display: inline-flex; flex: none; align-items: center; gap: 7px; padding: 11px 10px 12px; border: 0; background: none; color: var(--fg-muted); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+.cyber-scope .glitch-tabs button:hover { color: var(--fg); }
+.cyber-scope .glitch-tabs button.active { color: var(--fg); }
+.cyber-scope .glitch-tabs button.active::after { content: ''; position: absolute; right: 8px; bottom: -1px; left: 8px; height: 2px; border-radius: 2px 2px 0 0; background: var(--accent); }
+.cyber-scope .glitch-tab-count { min-width: 20px; padding: 1px 6px; border-radius: 999px; background: var(--bg-2); color: var(--fg-muted); font: 600 11px/1.4 var(--mono); text-align: center; }
+.cyber-scope .glitch-tabs button.active .glitch-tab-count { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
+.cyber-scope .glitch-tab-live { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: cyber-pulse 2.4s ease-in-out infinite; }
+.cyber-scope .glitch-tab-body { min-width: 0; background: var(--bg); }
+.cyber-scope .glitch-tab-body > .ui-empty { min-height: 300px; }
+
+/* Findings */
+
+.cyber-scope .glitch-findings { padding: 16px 22px 24px; }
+.cyber-scope .glitch-findings-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; margin-bottom: 14px; }
+.cyber-scope .glitch-filter { display: flex; flex-wrap: wrap; gap: 6px; }
+.cyber-scope .glitch-filter button { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 4px 11px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg-1); color: var(--fg-muted); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+.cyber-scope .glitch-filter button i { width: 7px; height: 7px; border-radius: 50%; background: var(--sev); }
+.cyber-scope .glitch-filter button span { color: var(--fg-faint); font-family: var(--mono); }
+.cyber-scope .glitch-filter button:hover { color: var(--fg); }
+.cyber-scope .glitch-filter button[aria-pressed="true"] { border-color: color-mix(in srgb, var(--sev, var(--accent)) 60%, var(--border)); background: color-mix(in srgb, var(--sev, var(--accent)) 12%, var(--bg-1)); color: var(--fg); }
+.cyber-scope .glitch-search { position: relative; display: flex; flex: 1 1 200px; align-items: center; max-width: 320px; margin-left: auto; color: var(--fg-faint); }
+.cyber-scope .glitch-search .glitch-icon { position: absolute; left: 10px; }
+.cyber-scope .glitch-search input { min-height: 32px; padding-left: 32px; }
+.cyber-scope .glitch-toggle { display: inline-flex; align-items: center; gap: 7px; color: var(--fg-muted); font-size: 12px; cursor: pointer; }
+.cyber-scope .glitch-toggle input { width: auto; min-height: 0; margin: 0; }
+.cyber-scope .glitch-findings-none { padding: 18px 2px; }
+
+.cyber-scope .glitch-finding-list { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.cyber-scope .glitch-finding { overflow: hidden; border: 1px solid var(--border); border-radius: calc(var(--radius) + 2px); background: var(--bg-1); box-shadow: inset 3px 0 0 var(--sev, var(--border)); }
+.cyber-scope .glitch-finding:has(.glitch-finding-head .sev-critical) { --sev: var(--sev-critical); }
+.cyber-scope .glitch-finding:has(.glitch-finding-head .sev-high) { --sev: var(--sev-high); }
+.cyber-scope .glitch-finding:has(.glitch-finding-head .sev-medium) { --sev: var(--sev-medium); }
+.cyber-scope .glitch-finding:has(.glitch-finding-head .sev-low) { --sev: var(--sev-low); }
+.cyber-scope .glitch-finding:has(.glitch-finding-head .sev-info) { --sev: var(--sev-info); }
+.cyber-scope .glitch-finding.set-aside { opacity: .62; }
+.cyber-scope .glitch-finding-head { display: flex; align-items: center; gap: 14px; width: 100%; padding: 13px 14px 13px 17px; border: 0; background: none; color: var(--fg); text-align: left; font: inherit; cursor: pointer; }
+.cyber-scope .glitch-finding-head:hover { background: var(--bg-2); }
+.cyber-scope .glitch-finding-title { display: flex; flex: 1; flex-direction: column; gap: 4px; min-width: 0; }
+.cyber-scope .glitch-finding-title strong { font-size: 13.5px; font-weight: 620; line-height: 1.35; }
+.cyber-scope .glitch-finding-title small { display: flex; flex-wrap: wrap; gap: 0 8px; color: var(--fg-faint); font: 11.5px var(--mono); overflow-wrap: anywhere; }
+.cyber-scope .glitch-finding-title small span + span::before { content: '·'; margin-right: 8px; }
+.cyber-scope .glitch-finding-flag { padding: 2px 8px; border: 1px dashed var(--border); border-radius: 999px; color: var(--fg-faint); font-size: 11px; white-space: nowrap; }
+.cyber-scope .glitch-finding-id { color: var(--fg-faint); font-size: 11px; white-space: nowrap; }
+.cyber-scope .glitch-finding-head > .glitch-icon { color: var(--fg-faint); transition: transform 120ms ease; }
+.cyber-scope .glitch-finding.open .glitch-finding-head > .glitch-icon { transform: rotate(90deg); }
+.cyber-scope .glitch-finding.open .glitch-finding-head { border-bottom: 1px solid var(--border); }
+.cyber-scope .glitch-finding-body { padding: 4px 0 0 3px; background: var(--bg-1); }
+.cyber-scope .glitch-finding-body .glitch-md { max-width: 100ch; padding: 16px 22px 8px; }
+.cyber-scope .glitch-finding-body .glitch-md h3 { margin-top: 1.4em; color: var(--fg-muted); font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.cyber-scope .glitch-facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 12px 20px; margin: 14px 22px 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); }
+.cyber-scope .glitch-facts div.wide { grid-column: 1 / -1; }
+.cyber-scope .glitch-facts dt { color: var(--fg-faint); font: 700 10px/1.4 var(--mono); letter-spacing: .08em; text-transform: uppercase; }
+.cyber-scope .glitch-facts dd { margin: 3px 0 0; font-size: 13px; overflow-wrap: anywhere; }
+.cyber-scope .glitch-facts dd code { font-size: 12.5px; }
+.cyber-scope .glitch-finding-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 6px 22px 18px; }
+
+/* Output */
+
+.cyber-scope .glitch-output { display: flex; flex-direction: column; }
+.cyber-scope .glitch-output-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px 10px 22px; border-bottom: 1px solid var(--border); background: var(--bg-1); color: var(--fg-muted); font-size: 12px; }
+.cyber-scope .glitch-output-bar > span { display: inline-flex; align-items: center; gap: 10px; }
+.cyber-scope .glitch-output-bar small { color: var(--fg-faint); }
+.cyber-scope .glitch-output-bar > div { display: flex; gap: 8px; }
+.cyber-scope .glitch-output pre { height: min(620px, calc(100dvh - 340px)); min-height: 320px; margin: 0; padding: 16px 22px; overflow: auto; background: var(--bg); color: var(--fg-muted); font-size: 12.5px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Reports and files */
+
+.cyber-scope .glitch-viewer { display: flex; flex-direction: column; min-width: 0; }
+.cyber-scope .glitch-viewer-bar { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 16px; border-bottom: 1px solid var(--border); background: var(--bg-1); }
+.cyber-scope .glitch-viewer-name { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--fg-faint); }
+.cyber-scope .glitch-viewer-name strong { flex: none; color: var(--fg); font-size: 13px; font-weight: 600; }
+.cyber-scope .glitch-viewer-name small { min-width: 0; overflow: hidden; font: 11.5px var(--mono); text-overflow: ellipsis; white-space: nowrap; }
+.cyber-scope .glitch-viewer-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.cyber-scope .glitch-viewer-body { flex: 1; min-width: 0; background: var(--bg); }
+.cyber-scope .glitch-viewer-body pre { margin: 0; padding: 18px 22px; color: var(--fg-muted); font-size: 12.5px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cyber-scope .glitch-viewer-note { margin: 0; padding: 14px 22px; }
+.cyber-scope .glitch-viewer.flush .glitch-viewer-bar { padding-left: 22px; }
+
+.cyber-scope .glitch-files { display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 420px; }
+.cyber-scope .glitch-file-list { display: flex; flex-direction: column; gap: 12px; padding: 12px 8px; border-right: 1px solid var(--border); background: var(--bg-1); }
+.cyber-scope .glitch-file-group { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.cyber-scope .glitch-file-dir { padding: 0 8px 5px; overflow: hidden; color: var(--fg-faint); font: 600 10.5px/1.4 var(--mono); text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.cyber-scope .glitch-file-list button { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding: 6px 8px; border: 0; border-radius: var(--radius); background: none; color: var(--fg-muted); text-align: left; font: inherit; font-size: 12.5px; cursor: pointer; overflow-wrap: anywhere; }
+.cyber-scope .glitch-file-list button:hover { background: var(--bg-2); color: var(--fg); }
+.cyber-scope .glitch-file-list button.active { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--fg); }
+.cyber-scope .glitch-file-list button.active .glitch-icon { color: var(--accent); }
+
+/* Single run page & All runs page */
+
+.cyber-scope .glitch-run-page { display: flex; flex-direction: column; gap: 14px; max-width: 1240px; }
+.cyber-scope .glitch-run-page > .glitch-card { overflow: hidden; }
+.cyber-scope .glitch-run-page .glitch-run-title h2 { font-size: 24px; }
+.cyber-scope .glitch-back { display: inline-flex; align-self: flex-start; align-items: center; gap: 4px; color: var(--fg-muted); font-size: 13px; font-weight: 560; text-decoration: none; }
+.cyber-scope .glitch-back:hover { color: var(--accent); }
+.cyber-scope .glitch-started-by { color: var(--accent); font-weight: 600; text-decoration: none; }
+.cyber-scope .glitch-started-by:hover { text-decoration: underline; }
+
+.cyber-scope .glitch-runs-page { max-width: 1040px; }
+.cyber-scope .glitch-runs-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s-3); margin-bottom: var(--s-3); }
+.cyber-scope .glitch-runs-bar .dc-seg { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.cyber-scope .glitch-runs-bar .dc-seg button { flex: none; white-space: nowrap; }
+.cyber-scope .glitch-runs-list { margin: 0; padding: var(--s-2); }
+.cyber-scope .glitch-runs-list .glitch-row-tool .tool-mark { color: var(--fg-muted); }
+
+/* Board / Ledger */
+
+.cyber-scope .glitch-ledger-page { display: flex; flex-direction: column; gap: 14px; max-width: 1100px; }
+.cyber-scope .glitch-ledger-card { overflow: hidden; }
+.cyber-scope .glitch-ledger-pad { padding: var(--s-4); }
+.cyber-scope .glitch-ledger-h2 { margin: 0; font-size: 16px; font-weight: 650; }
+.cyber-scope .glitch-ledger-h3 { margin: var(--s-4) 0 var(--s-2); font-size: 13.5px; font-weight: 650; }
+.cyber-scope .glitch-ledger-desc { color: var(--fg-muted); }
+.cyber-scope .glitch-ledger-local { padding: var(--s-6) var(--s-4); }
+.cyber-scope .glitch-ledger-link { color: var(--accent); font-weight: 600; text-decoration: none; }
+.cyber-scope .glitch-ledger-link:hover { text-decoration: underline; }
+
+.cyber-scope .glitch-ledger-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
+.cyber-scope .glitch-ledger-text.is-title { display: inline; font: inherit; }
+
+.cyber-scope .glitch-ledger-banner { --tone: var(--fg-faint); margin: 0; padding: 10px 14px; border: 1px solid color-mix(in srgb, var(--tone) 40%, var(--border)); border-radius: var(--radius); background: color-mix(in srgb, var(--tone) 8%, transparent); font-size: 13px; }
+.cyber-scope .glitch-ledger-card > .glitch-ledger-banner { margin: 0 22px 14px; }
+.cyber-scope .glitch-ledger-error { --tone: var(--fg-faint); margin: 0; padding: 8px 12px; border-left: 3px solid var(--tone); border-radius: 0 var(--radius) var(--radius) 0; background: color-mix(in srgb, var(--tone) 8%, transparent); color: var(--fg); font-size: 12.5px; }
+.cyber-scope .glitch-ledger-warn { margin: 8px 0; padding: 8px 10px; border-left: 3px solid var(--warn); background: color-mix(in srgb, var(--warn) 8%, transparent); font-size: 12px; line-height: 1.5; }
+.cyber-scope .glitch-ledger-readlist { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; padding: 0; border: 0; }
+.cyber-scope .glitch-ledger-pickset { display: flex; flex-direction: column; gap: 8px; }
+
+.cyber-scope .glitch-ledger-search { display: flex; gap: var(--s-2); align-items: center; }
+.cyber-scope .glitch-ledger-search .glitch-search { max-width: none; margin-left: 0; }
+
+.cyber-scope .glitch-ledger-split { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 18px; align-items: start; }
+.cyber-scope .glitch-ledger-list { padding: var(--s-2) var(--s-3) var(--s-3); }
+.cyber-scope .glitch-ledger-list .ui-empty { min-height: 240px; }
+.cyber-scope .glitch-ledger-new { padding: 20px 22px 22px; }
+.cyber-scope .glitch-ledger-rows { margin: 0; }
+.cyber-scope .glitch-ledger-rows .glitch-row-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.cyber-scope .glitch-ledger-rows .glitch-ledger-desc { overflow: hidden; font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+.cyber-scope .glitch-ledger-rows small { display: flex; flex-wrap: wrap; gap: 0 8px; color: var(--fg-faint); font-size: 12px; }
+.cyber-scope .glitch-ledger-rows small span + span::before { content: '·'; margin-right: 8px; }
+
+.cyber-scope .glitch-tabs a.glitch-tab-link { position: relative; display: inline-flex; flex: none; align-items: center; gap: 7px; padding: 11px 10px 12px; color: var(--fg-muted); font-size: 13px; font-weight: 600; text-decoration: none; }
+.cyber-scope .glitch-tabs a.glitch-tab-link:hover, .cyber-scope .glitch-tabs a.glitch-tab-link.active { color: var(--fg); }
+.cyber-scope .glitch-tabs a.glitch-tab-link.active::after { content: ''; position: absolute; right: 8px; bottom: -1px; left: 8px; height: 2px; border-radius: 2px 2px 0 0; background: var(--accent); }
+.cyber-scope .glitch-tabs a.active .glitch-tab-count { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
+.cyber-scope .glitch-ledger-body { padding: 16px 22px 24px; }
+
+.cyber-scope .glitch-ledger-chips { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; vertical-align: middle; }
+.cyber-scope .glitch-actor { --tone: var(--fg-faint); display: inline-flex; align-items: baseline; gap: 6px; padding: 2px 8px; border: 1px solid color-mix(in srgb, var(--tone) 45%, transparent); border-radius: 999px; background: color-mix(in srgb, var(--tone) 14%, transparent); color: var(--fg); font-size: 11.5px; line-height: 1.4; }
+.cyber-scope .glitch-actor.is-person { --tone: var(--ok); }
+.cyber-scope .glitch-actor.is-model { --tone: var(--warn); }
+.cyber-scope .glitch-actor.is-tool { --tone: var(--accent); }
+.cyber-scope .glitch-actor.is-reviewer { --tone: var(--warn); border-style: dashed; }
+.cyber-scope .glitch-actor-kind { font-weight: 650; }
+.cyber-scope .glitch-actor-detail { color: var(--fg-muted); overflow-wrap: anywhere; }
+.cyber-scope .glitch-declared { padding: 0 5px; border: 1px dashed var(--fg-faint); border-radius: 4px; color: var(--fg-muted); font: 600 10px/1.5 var(--mono); font-style: normal; letter-spacing: .04em; text-transform: uppercase; }
+.cyber-scope .glitch-taint { --tone: var(--fg-faint); padding: 1px 7px; border: 1px solid color-mix(in srgb, var(--tone) 60%, var(--border)); border-radius: 4px; color: color-mix(in srgb, var(--tone) 80%, var(--fg)); font: 600 10.5px/1.4 var(--mono); letter-spacing: .03em; text-transform: uppercase; }
+.cyber-scope .glitch-taint.is-person { --tone: var(--ok); }
+.cyber-scope .glitch-taint.is-model { --tone: var(--warn); }
+.cyber-scope .glitch-taint.is-tool { --tone: var(--accent); }
+
+.cyber-scope .glitch-ledger-timeline { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.cyber-scope .glitch-entry { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border: 1px solid var(--border); border-radius: calc(var(--radius) + 2px); background: var(--bg-1); }
+.cyber-scope .glitch-entry-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.cyber-scope .glitch-entry-kind { color: var(--fg); font: 700 10.5px/1.3 var(--mono); letter-spacing: .06em; text-transform: uppercase; }
+.cyber-scope .glitch-entry-when { margin-left: auto; color: var(--fg-faint); font-size: 12px; }
+.cyber-scope .glitch-entry-seq { color: var(--fg-faint); font-size: 11.5px; }
+.cyber-scope .glitch-entry-summary { margin: 0; color: var(--fg-muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.cyber-scope .glitch-entry-excerpt pre, .cyber-scope .glitch-native-body pre { max-height: 360px; margin: 6px 0 0; padding: 10px 12px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cyber-scope .glitch-entry-refs { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; padding: 0; color: var(--fg-muted); font-size: 12px; list-style: none; }
+.cyber-scope .glitch-entry-refs a { text-decoration: none; }
+.cyber-scope .glitch-entry-foot { display: flex; flex-wrap: wrap; gap: 6px; }
+.cyber-scope .glitch-entry-foot:empty { display: none; }
+.cyber-scope .glitch-entry.kind-capture_gap, .cyber-scope .glitch-entry.kind-recovery { border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }
+
+.cyber-scope .glitch-native .glitch-compose-head { padding-bottom: 0; }
+.modal.cyber-scope.glitch-native { width: min(860px, 100%); }
+.cyber-scope .glitch-native-body { display: flex; flex-direction: column; gap: 10px; padding: 14px 22px 22px; overflow: auto; }
+.cyber-scope .glitch-native-body pre { max-height: 60vh; }
+
+.cyber-scope .glitch-ledger-tl, .cyber-scope .glitch-ledger-thread { display: flex; flex-direction: column; gap: 14px; }
+.cyber-scope .glitch-ledger-post { gap: 12px; padding: 14px; border: 1px solid var(--border); border-radius: calc(var(--radius) + 2px); background: var(--bg-1); }
+.cyber-scope .glitch-ledger-post > .btn { align-self: flex-start; }
+.cyber-scope .glitch-ledger-post-row { display: flex; flex-wrap: wrap; gap: 12px; }
+.cyber-scope .glitch-ledger-post-row > .glitch-field { flex: 1 1 180px; min-width: 0; }
+.cyber-scope .glitch-ledger-linkform { padding: 0 2px; }
+.cyber-scope .glitch-ledger-linkform[open] > summary { margin-bottom: 8px; }
+.cyber-scope .glitch-ledger-linkform select { min-width: 0; }
+.cyber-scope .glitch-ledger-filter { flex-direction: row; align-items: center; gap: 8px; }
+.cyber-scope .glitch-ledger-filter select { width: auto; }
+
+.cyber-scope .glitch-ledger-findings { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.cyber-scope .glitch-ledger-finding { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--border); border-radius: calc(var(--radius) + 2px); background: var(--bg-1); }
+.cyber-scope .glitch-ledger-finding.is-open { border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); }
+.cyber-scope .glitch-ledger-finding header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.cyber-scope .glitch-ledger-finding h3 { flex: 1 1 260px; min-width: 0; margin: 0; font-size: 14.5px; font-weight: 640; }
+.cyber-scope .glitch-ledger-finding-run { color: var(--fg-muted); font: 12px var(--mono); text-decoration: none; }
+.cyber-scope .glitch-ledger-finding-meta { margin: 0; color: var(--fg-muted); font-size: 12.5px; line-height: 1.9; }
+.cyber-scope .glitch-ledger-finding-set .glitch-field { max-width: 360px; }
+.cyber-scope .glitch-ledger-proposals h4, .cyber-scope .glitch-ledger-reviews h4 { margin: 0 0 6px; color: var(--fg-faint); font: 700 10px/1.2 var(--mono); letter-spacing: .1em; text-transform: uppercase; }
+.cyber-scope .glitch-ledger-proposals ul { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.cyber-scope .glitch-ledger-proposals li { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px dashed var(--border); border-radius: var(--radius); font-size: 12.5px; }
+
+.cyber-scope .glitch-ledger-target { display: flex; flex-direction: column; gap: 6px; }
+.cyber-scope .glitch-ledger-target h2 { margin: 6px 0 0; font-size: 18px; overflow-wrap: anywhere; }
+.cyber-scope .glitch-links { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.cyber-scope .glitch-links > li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-1); font-size: 12.5px; }
+.cyber-scope .glitch-links code, .cyber-scope .glitch-path code { overflow-wrap: anywhere; }
+.cyber-scope .glitch-link-line { flex: 1 1 260px; min-width: 0; }
+.cyber-scope .glitch-link-line small, .cyber-scope .glitch-path small { color: var(--fg-faint); }
+.cyber-scope .glitch-path-rel { color: var(--fg-muted); font-style: italic; }
+.cyber-scope .glitch-link-open { font-size: 12px; font-weight: 600; text-decoration: none; }
+
+.cyber-scope .glitch-ledger-status { display: flex; flex-direction: column; gap: 4px; }
+.cyber-scope .glitch-ledger-status section > p { margin: 0 0 6px; font-size: 13px; }
+.cyber-scope .glitch-ledger-status .tone-warn,
+.cyber-scope .glitch-gaps .tone-warn,
+.cyber-scope .glitch-run-title .tone-warn,
+.cyber-scope .glitch-coverage .tone-warn { color: var(--warn); }
+.cyber-scope .glitch-gaps { display: flex; flex-direction: column; gap: 4px; margin: 4px 0 8px; padding-left: 18px; font-size: 12.5px; }
+
+.cyber-scope .glitch-results { display: flex; flex-direction: column; gap: 14px; }
+.cyber-scope .glitch-resolved { padding: 16px 20px 20px; }
+.cyber-scope .glitch-resolved-head h2 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+.cyber-scope .glitch-resolved-head p { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 6px 0 0; font-size: 12.5px; }
+.cyber-scope .glitch-resolved-head a { text-decoration: none; }
+.cyber-scope .glitch-group { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+.cyber-scope .glitch-group header h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 13.5px; font-weight: 650; }
+.cyber-scope .glitch-group header p { margin: 2px 0 10px; color: var(--fg-faint); font-size: 12px; }
+.cyber-scope .glitch-hits { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.cyber-scope .glitch-hit { display: flex; flex-direction: column; gap: 6px; }
+.cyber-scope .glitch-hit-where { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0; color: var(--fg-muted); font-size: 12px; }
+.cyber-scope .glitch-hit-where a { font-weight: 600; text-decoration: none; }
+.cyber-scope .glitch-hit-version { margin: 0; color: var(--fg-muted); font-size: 12px; }
+.cyber-scope .glitch-hit-version.tone-warn { color: var(--warn); }
+.cyber-scope .glitch-unlinked { padding: 0 6px; border: 1px dashed var(--fg-faint); border-radius: 4px; color: var(--fg-muted); font: 700 10px/1.6 var(--mono); letter-spacing: .06em; text-transform: uppercase; }
+.cyber-scope .glitch-path { display: flex; flex-direction: column; gap: 4px; margin: 0; padding-left: 18px; font-size: 12.5px; }
+.cyber-scope .glitch-coverage h3 { margin: 0 0 4px; font-size: 13.5px; }
+.cyber-scope .glitch-coverage ul { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 0; padding-left: 18px; font-size: 12.5px; }
+
+.modal.cyber-scope.glitch-attach { width: min(620px, 100%); }
+.cyber-scope .glitch-attach-body { display: flex; flex-direction: column; gap: 14px; padding: 14px 22px 22px; overflow: auto; }
+.cyber-scope .glitch-attach-body .glitch-form { padding: 0; }
+.cyber-scope .glitch-ledger-risks { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border)); border-radius: var(--radius); background: color-mix(in srgb, var(--warn) 8%, transparent); font-size: 12.5px; line-height: 1.5; }
+.cyber-scope .glitch-ledger-risks p { margin: 0; }
+.cyber-scope .glitch-ledger-server { margin: 0; color: var(--fg-muted); font-size: 12.5px; }
+.cyber-scope .glitch-attach-list { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.cyber-scope .glitch-attach-list li { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-1); }
+.cyber-scope .glitch-attach-list li > div { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.cyber-scope .glitch-attach-list small { color: var(--fg-muted); font-size: 12px; overflow-wrap: anywhere; }
+
+.cyber-scope.glitch-compose .glitch-ledger-filing,
+.cyber-scope .glitch-compose .glitch-ledger-filing { padding-bottom: 0; }
+.cyber-scope .glitch-first-form .glitch-ledger-filing { margin-bottom: 18px; }
+
+/* Run requests */
+
+.cyber-scope .glitch-runreqs { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.cyber-scope .glitch-runreq > article { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--border); border-radius: calc(var(--radius) + 2px); background: var(--bg-1); }
+.cyber-scope .glitch-runreq.is-pending > article { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
+.cyber-scope .glitch-runreq-who { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12.5px; overflow-wrap: anywhere; }
+.cyber-scope .glitch-runreq-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; margin: 0; font-size: 13px; }
+.cyber-scope .glitch-runreq-facts dt { color: var(--fg-faint); }
+.cyber-scope .glitch-runreq-facts dd { margin: 0; overflow-wrap: anywhere; }
+.cyber-scope .glitch-runreq-h { margin: 0; color: var(--fg-muted); font-size: 12px; font-weight: 600; }
+.cyber-scope .glitch-runreq-instruction { max-height: 320px; margin: 0; padding: 10px 12px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cyber-scope .glitch-runreq-instruction:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cyber-scope .glitch-runreq-approve { gap: 12px; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); }
+.cyber-scope .glitch-runreq-approve .glitch-field input { max-width: 420px; }
+
+/* Terminal */
+
+.cyber-scope .glitch-page-terminal { display: flex; flex-direction: column; height: 100%; overflow: hidden; padding: 16px; }
+.cyber-scope .glitch-terminal {
+  position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: hidden;
+  border: 1px solid var(--border); border-radius: 10px;
+  background: #0b0d12;
+}
+:root[data-theme="light"] .cyber-scope .glitch-terminal { background: var(--bg-1); }
+@media (prefers-color-scheme: light) { :root:not([data-theme]) .cyber-scope .glitch-terminal { background: var(--bg-1); } }
+.cyber-scope .glitch-terminal-bar {
+  display: flex; align-items: center; gap: 12px; height: 32px; padding: 0 12px; flex: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+  color: var(--fg-faint); font: 11.5px var(--mono);
+}
+.cyber-scope .glitch-terminal-bar a { color: var(--fg-faint); text-decoration: none; }
+.cyber-scope .glitch-terminal-bar a:hover { color: var(--fg); }
+.cyber-scope .glitch-terminal-state { display: inline-flex; align-items: center; gap: 7px; color: var(--fg-muted); }
+.cyber-scope .glitch-terminal-state i { width: 7px; height: 7px; border-radius: 50%; background: var(--fg-faint); }
+.cyber-scope .glitch-terminal-state.is-connected i { background: var(--ok); }
+.cyber-scope .glitch-terminal-state.is-reconnecting i { background: var(--warn); animation: cyber-blink 1s steps(2) infinite; }
+.cyber-scope .glitch-terminal-state.is-connecting i { animation: cyber-blink 1s steps(2) infinite; }
+@keyframes cyber-blink { 50% { opacity: .25; } }
+.cyber-scope .glitch-terminal-keys { margin-left: auto; }
+.cyber-scope .glitch-terminal-keys kbd { margin: 0 2px; padding: 0 5px; border: 1px solid var(--border); border-radius: 4px; color: var(--fg-muted); font: inherit; }
+.cyber-scope .glitch-terminal-keys kbd + kbd { margin-left: 0; }
+.cyber-scope .glitch-terminal-screen { flex: 1; min-height: 0; padding: 8px 4px 4px 10px; }
+.cyber-scope .glitch-terminal-screen .xterm { height: 100%; }
+.cyber-scope .glitch-terminal-screen .xterm-viewport { background: transparent !important; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+.cyber-scope .glitch-terminal-ended { position: absolute; inset: 32px 0 0; display: grid; place-content: center; gap: 14px; justify-items: center; padding: 16px; background: color-mix(in srgb, var(--bg) 82%, transparent); backdrop-filter: blur(3px); color: var(--fg-muted); text-align: center; }
+.cyber-scope .glitch-terminal-ended p { margin: 0; }
+
+/* Companion */
+
+.cyber-scope .glitch-page-companion { display: flex; flex-direction: column; height: 100%; overflow: hidden; padding: 16px; }
+.cyber-scope .glitch-companion { display: flex; flex: 1; flex-direction: column; gap: 8px; min-height: 0; }
+.cyber-scope .glitch-companion-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 8px 12px; flex: none;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--bg-1); font-size: 12.5px;
+}
+.cyber-scope .glitch-companion-name { display: inline-flex; align-items: center; gap: 8px; }
+.cyber-scope .glitch-companion-vm { padding: 0 6px; border: 1px solid var(--border); border-radius: 4px; color: var(--fg-muted); font: 600 10.5px/1.6 var(--mono); letter-spacing: .04em; text-transform: uppercase; }
+.cyber-scope .glitch-companion-facts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; color: var(--fg-muted); }
+.cyber-scope .glitch-companion-links { display: inline-flex; flex-wrap: wrap; gap: 6px 14px; margin-left: auto; }
+.cyber-scope .glitch-companion-links a { color: var(--accent); text-decoration: none; }
+.cyber-scope .glitch-companion-links a:hover { text-decoration: underline; }
+.cyber-scope .glitch-companion-links a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.cyber-scope .glitch-companion-frame { flex: 1; width: 100%; min-height: 320px; border: 1px solid var(--border); border-radius: 10px; background: #0b0d12; }
+.cyber-scope .glitch-companion-refused { flex: 1; display: grid; place-content: center; padding: 16px; border: 1px dashed var(--border); border-radius: 10px; color: var(--fg-muted); text-align: center; }
+.cyber-scope .glitch-companion-note { margin: 0; color: var(--fg-faint); font-size: 12px; }
+.cyber-scope .glitch-companion-setup { display: flex; flex-direction: column; gap: 14px; max-width: 720px; padding: 22px; }
+.cyber-scope .glitch-companion-setup p { margin: 0; }
+.cyber-scope .glitch-companion-pick { max-width: 420px; }
+.cyber-scope .glitch-companion-readonly { margin: 0; padding: 6px 12px; border-left: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); font-size: 12.5px; }
+
+/* Responsive rules (scoped) */
+
+@media (max-width: 1100px) {
+  .cyber-scope .glitch-tests { grid-template-columns: 260px minmax(0, 1fr); }
+  .cyber-scope .glitch-first { grid-template-columns: minmax(0, 1fr); }
+  .cyber-scope .glitch-first-copy { order: -1; padding: 0; }
+  .cyber-scope .glitch-files { grid-template-columns: minmax(0, 1fr); }
+  .cyber-scope .glitch-file-list { flex-direction: row; gap: 4px 16px; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid var(--border); }
+  .cyber-scope .glitch-file-group { flex-direction: row; flex-wrap: wrap; align-items: center; }
+  .cyber-scope .glitch-file-dir { padding: 0 6px 0 0; direction: ltr; }
+  .cyber-scope .glitch-file-list button { width: auto; }
+}
+
+@media (max-width: 900px) {
+  .cyber-scope .glitch-tests { grid-template-columns: minmax(0, 1fr); }
+  .cyber-scope .glitch-tests-side { position: static; max-height: 340px; }
+  .cyber-scope .glitch-run-head { flex-direction: column; padding: 18px 16px 12px; }
+  .cyber-scope .glitch-run-title { flex: none; width: 100%; }
+  .cyber-scope .glitch-run-instruction,
+  .cyber-scope .glitch-outcome,
+  .cyber-scope .glitch-summary,
+  .cyber-scope .glitch-run-boundary { margin-right: 16px; margin-left: 16px; }
+  .cyber-scope .glitch-summary { grid-template-columns: minmax(0, 1fr); grid-template-areas: "total" "bar" "counts"; }
+  .cyber-scope .glitch-summary-counts { display: none; }
+  .cyber-scope .glitch-tabs { padding: 0 6px; }
+  .cyber-scope .glitch-findings { padding: 14px 12px 20px; }
+  .cyber-scope .glitch-search { max-width: none; margin-left: 0; }
+  .cyber-scope .glitch-finding-head { flex-wrap: wrap; gap: 8px 12px; }
+  .cyber-scope .glitch-finding-title { flex-basis: 100%; order: 2; }
+  .cyber-scope .glitch-finding-head > .glitch-icon { margin-left: auto; }
+  .cyber-scope .glitch-finding-body .glitch-md { padding: 14px 14px 6px; }
+  .cyber-scope .glitch-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 12px 14px 0; }
+  .cyber-scope .glitch-finding-actions { padding: 6px 14px 16px; }
+  .cyber-scope .glitch-output-bar { flex-direction: column; align-items: stretch; padding: 10px 14px; }
+  .cyber-scope .glitch-output pre { height: 420px; padding: 14px; }
+  .cyber-scope .glitch-viewer-bar { flex-direction: column; align-items: stretch; }
+  .cyber-scope .glitch-viewer-actions { flex-wrap: wrap; }
+  .cyber-scope .glitch-md { padding: 18px 16px 32px; }
+  .cyber-scope .glitch-ledger-split { grid-template-columns: minmax(0, 1fr); }
+  .cyber-scope .glitch-ledger-body { padding: 14px 12px 20px; }
+  .cyber-scope .glitch-ledger-card > .glitch-ledger-banner { margin: 0 16px 12px; }
+  .cyber-scope .glitch-entry-when { margin-left: 0; }
+  .cyber-scope .glitch-attach-list li { flex-direction: column; }
+  .cyber-scope .glitch-companion-links { margin-left: 0; }
+}
+
+@media (max-width: 760px) {
+  .cyber-scope.glitch-shell { grid-template-columns: minmax(0, 1fr); }
+  .cyber-scope .glitch-sidebar {
+    position: fixed;
+    top: 48px;
+    bottom: 0;
+    left: 0;
+    z-index: 60;
+    width: min(280px, 84vw);
+    height: auto;
+    transform: translateX(-105%);
+    transition: transform 180ms ease-out;
+    box-shadow: var(--shadow-3);
+  }
+  .cyber-scope.glitch-shell.menu-open .glitch-sidebar {
+    transform: translateX(0);
+  }
+  .cyber-scope.glitch-shell.menu-open .cyber-scrim {
+    display: block;
+    position: fixed;
+    inset: 48px 0 0 0;
+    z-index: 55;
+    background: rgba(0, 0, 0, 0.45);
+  }
+  .cyber-scope .glitch-nav ul a.active::before,
+  .cyber-scope .glitch-nav ul a.active::after { display: none; }
+  .cyber-scope .glitch-main { padding: var(--s-4) var(--s-3) var(--s-7); }
+  .cyber-scope .glitch-page-terminal { padding: 0; }
+  .cyber-scope .glitch-terminal { border: 0; border-radius: 0; }
+  .cyber-scope .glitch-terminal-keys { display: none; }
+  .cyber-scope .glitch-terminal-screen { padding: 4px 0 0 4px; }
+  .cyber-scope .glitch-page-companion { padding: 8px; }
+}
+
+@media (max-width: 600px) {
+  .cyber-scope .glitch-runreq > article { padding: 12px; }
+  .cyber-scope .glitch-runreq-facts { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .cyber-scope .glitch-runreq-facts dd { margin-bottom: 6px; }
+}
+
+@media (max-width: 520px) {
+  .cyber-scope .glitch-field-pair { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (pointer: coarse) {
+  .cyber-scope .btn { min-height: 40px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cyber-scope *, .cyber-scope *::before, .cyber-scope *::after { animation: none !important; transition: none !important; }
+}

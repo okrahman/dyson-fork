@@ -122,6 +122,46 @@ pub async fn serve(state: Arc<HttpState>, listener: TcpListener) -> dyson_core::
     super::serve_loop(state, listener, None).await
 }
 
+/// Build an `HttpState` with `CyberRuntime` attached for integration tests.
+#[allow(clippy::too_many_arguments)]
+pub fn build_cyber_state(
+    settings: Settings,
+    registry: Arc<ClientRegistry>,
+    history: Option<Arc<dyn ChatHistory>>,
+    feedback: Option<Arc<FeedbackStore>>,
+    auth: Arc<dyn Auth>,
+    auth_mode: AuthMode,
+    config_path: Option<PathBuf>,
+    cyber: Arc<crate::cyber::CyberRuntime>,
+) -> Arc<HttpState> {
+    let loopback_only_host_check = matches!(auth_mode, AuthMode::None);
+    Arc::new(
+        HttpState::new(
+            settings,
+            registry,
+            history,
+            feedback,
+            auth,
+            auth_mode,
+            config_path,
+            loopback_only_host_check,
+            None,
+            false,
+        )
+        .with_cyber(cyber),
+    )
+}
+
+/// Drive the accept loop with a synthetic peer address (for integration tests
+/// exercising remote Swarm peers or container-bridge peer guard over loopback).
+pub async fn serve_with_peer_override(
+    state: Arc<HttpState>,
+    listener: TcpListener,
+    peer_override: std::net::SocketAddr,
+) -> dyson_core::error::Result<()> {
+    super::serve_loop_with_peer_override(state, listener, None, Some(peer_override)).await
+}
+
 /// Drive the `image_generate` / agent `send_file` path from a test
 /// without standing up a real LLM turn: look up the chat, build a
 /// one-shot `SseOutput` over its broadcast channel, and call the

@@ -114,6 +114,7 @@ impl TelegramController {
     ///
     /// Returns `None` if the type doesn't match or if required fields
     /// (bot_token) are missing.
+    #[allow(clippy::cognitive_complexity)]
     pub fn from_config(config: &ControllerConfig) -> Option<Self> {
         if config.controller_type != "telegram" {
             return None;

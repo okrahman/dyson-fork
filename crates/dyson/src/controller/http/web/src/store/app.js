@@ -32,6 +32,8 @@ const INITIAL = {
   tools: {},
   skills: { builtin: [], mcp: [], denials: [] },
   stateSync: { configured: false, last_success_at: null, last_error_at: null, last_error: null },
+  cyberEnabled: false,
+  agentLoaded: false,
   // Imperative UI pokes.  Replaces the old `window.dispatchEvent(new
   // CustomEvent(...))` channel: a counter is the cheap way to signal
   // "fire this once" without the listener missing the dispatch (React
@@ -178,13 +180,21 @@ export function setSkills(skills) {
   app.dispatch(s => ({ ...s, skills: next }));
 }
 
+export function setCyberEnabled(v) {
+  const next = Boolean(v);
+  app.dispatch(s => s.cyberEnabled === next && s.agentLoaded ? s : { ...s, cyberEnabled: next, agentLoaded: true });
+}
+
 export function setAgentInfo(agent) {
   const name = (agent?.name || '').trim();
   const skills = normalizeSkills(agent?.skills);
+  const cyberEnabled = Boolean(agent?.cyber?.enabled);
   app.dispatch(s => ({
     ...s,
     agentName: name,
     skills,
+    cyberEnabled,
+    agentLoaded: true,
     stateSync: agent?.state_sync && typeof agent.state_sync === 'object'
       ? {
           configured: Boolean(agent.state_sync.configured),

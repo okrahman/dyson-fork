@@ -10,10 +10,13 @@
 // process-global elicitation broker in `skill::mcp::elicitation`.
 // ===========================================================================
 
-use super::super::responses::{Resp, bad_request, json_ok, not_found, read_json_capped};
+use super::super::responses::{
+    Resp, bad_request, json_error, json_ok, not_found, read_json_capped,
+};
 use super::super::state::HttpState;
 use crate::agent::continuation::{HumanAnswer, RunCheckpoint};
 use crate::skill::mcp::elicitation;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 /// Maximum size of an elicitation answer body.  Answers are small forms.
@@ -76,7 +79,9 @@ pub(super) async fn respond(
     req: hyper::Request<hyper::body::Incoming>,
     state: Arc<HttpState>,
     id: &str,
+    peer: Option<SocketAddr>,
 ) -> Resp {
+    let headers = req.headers().clone();
     let body: serde_json::Value = match read_json_capped(req, MAX_ELICITATION_BODY).await {
         Ok(v) => v,
         Err(msg) => return bad_request(&msg),
@@ -95,6 +100,16 @@ pub(super) async fn respond(
         let Some(request) = pending.iter().find(|r| r["id"].as_str() == Some(id)) else {
             return not_found();
         };
+        let who = super::cyber::identify_caller(&state, peer, &headers).await;
+        if state.cyber_enabled()
+            && request.get("cyber_approval").is_some()
+            && !matches!(who, dyson_cyber::operator::Who::Operator { .. })
+        {
+            return json_error(
+                hyper::StatusCode::FORBIDDEN,
+                "only an authenticated operator may approve or decline a live-target scan",
+            );
+        }
         let answer: HumanAnswer = match serde_json::from_value(serde_json::json!({
             "request_id":request["request_id"],"action":action,"content":body.get("content").cloned().unwrap_or(serde_json::Value::Null)
         })) {
@@ -105,12 +120,13 @@ pub(super) async fn respond(
             run_id: serde_json::from_value(request["run_id"].clone()).expect("serialized RunId"),
             answer: Some(answer),
         };
-        return super::turns::resume(
+        return super::turns::resume_with_caller(
             state,
             request["conversation_id"]
                 .as_str()
                 .expect("serialized chat id"),
             resume,
+            who,
         )
         .await;
     }

@@ -1,0 +1,33 @@
+[package]
+name = "dyson-cyber"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dyson Cyber backend: testing harnesses, run manager, investigation ledger service, PTY terminals, container peer guard, operator classification, launcher isolation and loopback identity forwarder"
+
+[dependencies]
+chrono.workspace = true
+dyson-common.workspace = true
+dyson-cyber-ledger = { path = "../dyson-cyber-ledger" }
+dyson-identity-forwarder.workspace = true
+dyson-native-history.workspace = true
+hex.workspace = true
+http = "1"
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+dyson-identity-forwarder = { git = "ssh://git@github.com/JonCooperWorks/dyson-common.git", tag = "v0.1.17", features = ["test-loopback"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -2504,6 +2504,7 @@ button:disabled { cursor: not-allowed; }
   .topbar .menu-toggle, .topbar .new-chat { flex: 0 0 36px; width: 36px; height: 36px; }
   .topbar .spacer { display: none; }
   .topbar nav { order: 5; width: 100%; flex: 1 0 100%; display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; }
+  .topbar.has-cyber nav { grid-template-columns: repeat(6, 1fr); }
   .topbar nav button { width: auto; height: 46px; display: flex; flex-direction: column; gap: 4px; font-size: 10px; padding: 5px 2px; }
   .topbar nav button svg { width: 16px; height: 16px; }
   .topbar nav button span:not(.k) { display: inline; }

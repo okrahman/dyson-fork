@@ -278,6 +278,7 @@ struct SwarmErrorBody {
 }
 
 /// Top-level entry point called by `SseOutput::send_artefact`'s background task.
+#[allow(clippy::cognitive_complexity)]
 pub(crate) async fn push_artefact(
     ingest: Option<IngestConfig>,
     export: Option<ExportConfig>,
@@ -423,6 +424,7 @@ fn emit_live_notice(tx: &Option<broadcast::Sender<SseEvent>>, delta: String) {
 }
 
 /// Legacy base64 JSON POST to `{ingest_url}` with `it_` bearer.
+#[allow(clippy::cognitive_complexity)]
 async fn push_legacy_ingest(cfg: &IngestConfig, source: &ExportSource, meta: &ExportMetadata) {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as B64;
