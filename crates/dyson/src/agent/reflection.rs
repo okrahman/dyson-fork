@@ -118,6 +118,7 @@ and that is a fine place to land.\n\
 
 /// Run a mini agent loop: LLM calls tools in a loop until it stops or hits
 /// `max_iterations`.  Returns `(actions_taken, per-tool artifacts)`.
+#[allow(clippy::cognitive_complexity)]
 pub(super) async fn run_mini_loop(
     ctx: &DreamContext,
     system_prompt: &str,
@@ -562,6 +563,7 @@ impl Dream for MemoryMaintenanceDream {
 /// MEMORY.md.  Separated from the Dream impl so it can be tested with
 /// a mock LLM client.
 #[cfg(test)]
+#[allow(clippy::cognitive_complexity)]
 pub(super) async fn synthesize_to_workspace(
     client: &dyn LlmClient,
     config: &CompletionConfig,

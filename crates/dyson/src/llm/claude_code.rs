@@ -473,6 +473,7 @@ struct StreamParserState {
 }
 
 impl CliLineParser for StreamParserState {
+    #[allow(clippy::cognitive_complexity)]
     fn parse_line(&mut self, line: &str) -> Vec<Result<StreamEvent>> {
         let mut events = Vec::new();
 

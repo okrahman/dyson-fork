@@ -55,6 +55,7 @@ impl Agent {
     }
 
     /// Check rate limits, analyze dependencies, and execute tool calls in phases.
+    #[allow(clippy::cognitive_complexity)]
     pub(super) async fn execute_tool_calls(
         &mut self,
         tool_calls: &[ToolCall],
@@ -290,6 +291,7 @@ impl Agent {
 
     /// Process a tool execution result: render to output, format for the LLM,
     /// send attached files, and append the tool_result message to history.
+    #[allow(clippy::cognitive_complexity)]
     fn handle_tool_result(
         &mut self,
         call: &ToolCall,
@@ -594,6 +596,7 @@ impl Agent {
     /// 2. On Allow: look up tool → `tool.run()` → `sandbox.after()`
     /// 3. On Deny: return error ToolOutput
     /// 4. On Redirect: look up redirected tool → run it → `sandbox.after()`
+    #[allow(clippy::cognitive_complexity)]
     async fn execute_tool_call(
         &self,
         call: &ToolCall,
@@ -722,6 +725,7 @@ impl Agent {
     /// Look up `name`, run it with `input`, post-process through
     /// `sandbox.after`, and notify the owning skill.  Shared by the
     /// Allow and Redirect sandbox arms so post-processing stays identical.
+    #[allow(clippy::cognitive_complexity)]
     async fn run_named_tool(
         &self,
         name: &str,

@@ -195,6 +195,7 @@ fn decode_attachments(body: &TurnBody) -> Result<Vec<crate::media::Attachment>, 
         .collect()
 }
 
+#[allow(clippy::cognitive_complexity)]
 async fn clear_chat(state: &HttpState, handle: &ChatHandle, id: &str) -> Resp {
     if let Some(agent) = handle.agent.lock().await.as_mut() {
         agent.clear();
@@ -336,6 +337,7 @@ pub(super) async fn resume_with_caller(
     dispatch(body, state, id, Some(resume), who).await
 }
 
+#[allow(clippy::cognitive_complexity)]
 async fn dispatch(
     body: TurnBody,
     state: Arc<HttpState>,

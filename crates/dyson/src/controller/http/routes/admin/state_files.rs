@@ -34,6 +34,7 @@ struct RestoreStateFileBody {
     updated_at: i64,
 }
 
+#[allow(clippy::cognitive_complexity)]
 pub(in super::super) async fn post_state_file(
     req: Request<hyper::body::Incoming>,
     state: &HttpState,

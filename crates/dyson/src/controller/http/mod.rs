@@ -155,6 +155,7 @@ enum AuthInit {
 }
 
 impl HttpController {
+    #[allow(clippy::cognitive_complexity)]
     pub fn from_config(config: &ControllerConfig) -> Option<Self> {
         if config.controller_type != "http" {
             return None;

@@ -198,6 +198,7 @@ impl FileStore {
     /// and returns `Some(bytes_path)` on success.  If hard-linking fails
     /// (e.g. cross-device), avoids duplicating multi-gigabyte files and
     /// returns `None` so the caller keeps streaming from the original path.
+    #[allow(clippy::cognitive_complexity)]
     pub(crate) fn persist_static(
         data_dir: &std::path::Path,
         id: &str,
@@ -316,6 +317,7 @@ impl ArtefactStore {
     /// Best-effort write-through to disk.  Two files per artefact:
     /// `<id>.body` (raw content) and `<id>.meta.json` (kind, title,
     /// chat id, mime, created_at, optional metadata blob).
+    #[allow(clippy::cognitive_complexity)]
     pub(crate) fn persist_static(data_dir: &std::path::Path, id: &str, entry: &ArtefactEntry) {
         let sub = Self::dir_for_chat(data_dir, &entry.chat_id);
         if let Err(e) = std::fs::create_dir_all(&sub) {

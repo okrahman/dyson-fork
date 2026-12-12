@@ -269,6 +269,7 @@ async fn reload_patched_config(
     }
 }
 
+#[allow(clippy::cognitive_complexity)]
 pub(super) async fn post(req: Request<hyper::body::Incoming>, state: &HttpState) -> Resp {
     // Pull the configure secret BEFORE consuming the body — the
     // header check runs first so an unauthenticated caller can't

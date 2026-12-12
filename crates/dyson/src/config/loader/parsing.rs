@@ -83,6 +83,7 @@ pub fn enforce_cyber_settings(settings: &mut Settings) {
 }
 
 /// Parse named provider configurations into settings.
+#[allow(clippy::cognitive_complexity)]
 pub(super) fn parse_providers(
     providers: Option<std::collections::HashMap<String, JsonProviderConfig>>,
     secrets: &SecretRegistry,

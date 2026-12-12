@@ -39,6 +39,7 @@ pub async fn build_agent(
 
 /// Build an agent from settings, optionally wiring the shared Dyson Cyber
 /// runtime when `settings.cyber.enabled` is true.
+#[allow(clippy::cognitive_complexity)]
 pub async fn build_agent_with_cyber(
     settings: &Settings,
     controller_prompt: Option<&str>,

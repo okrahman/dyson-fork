@@ -406,6 +406,7 @@ impl McpHttpServer {
     /// - All other errors → HTTP 200 with JSON-RPC error in response body
     ///   (per JSON-RPC spec, transport errors use HTTP status codes, but
     ///   application errors are returned in the JSON-RPC response)
+    #[allow(clippy::cognitive_complexity)]
     async fn handle_request(&self, req: Request<hyper::body::Incoming>) -> Response<Full<Bytes>> {
         if req.method() != hyper::Method::POST || req.uri().path() != "/mcp" {
             return json_response(

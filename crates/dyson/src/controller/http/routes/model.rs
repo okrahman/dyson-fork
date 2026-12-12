@@ -16,6 +16,7 @@ use super::super::responses::{
 use super::super::state::{ChatHandle, HttpState, RuntimeModelSelection};
 use super::super::wire::{MAX_SMALL_BODY, ModelSwitchBody};
 
+#[allow(clippy::cognitive_complexity)]
 pub(super) async fn post(req: Request<hyper::body::Incoming>, state: Arc<HttpState>) -> Resp {
     let body: ModelSwitchBody = match read_json_capped(req, MAX_SMALL_BODY).await {
         Ok(b) => b,

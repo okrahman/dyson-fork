@@ -644,6 +644,7 @@ async fn run_harness_stage(
     }
 }
 
+#[allow(clippy::cognitive_complexity)]
 async fn run_security_harness_inner(
     rt: &SecurityHarnessRuntime,
     started_epoch: u64,

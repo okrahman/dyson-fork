@@ -101,6 +101,7 @@ impl FilesystemWorkspace {
     ///
     /// Creates the directory and default files if they don't exist.
     /// Reads all .md files in the root and the memory/ subdirectory.
+    #[allow(clippy::cognitive_complexity)]
     pub fn load(path: &Path, memory_config: MemoryConfig) -> Result<Self> {
         // Create the directory structure if it doesn't exist.
         for subdir in ["", "memory", "memory/notes", "skills", "kb/raw", "kb/wiki"] {
@@ -435,6 +436,7 @@ impl Workspace for FilesystemWorkspace {
         }
     }
 
+    #[allow(clippy::cognitive_complexity)]
     fn save(&self) -> Result<()> {
         let mut dirty = self
             .dirty

@@ -72,6 +72,7 @@ fn build_controllers(
 }
 
 /// Run `dyson listen`.
+#[allow(clippy::cognitive_complexity)]
 pub async fn run(
     config: Option<PathBuf>,
     sandbox_bypass: Option<dyson::sandbox::SandboxBypassGuard>,

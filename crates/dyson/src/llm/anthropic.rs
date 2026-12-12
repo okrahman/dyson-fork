@@ -394,6 +394,7 @@ impl LlmClient for AnthropicClient {
 struct AnthropicJsonParser;
 
 impl SseJsonParser for AnthropicJsonParser {
+    #[allow(clippy::cognitive_complexity)]
     fn parse_json(
         &mut self,
         json: &serde_json::Value,

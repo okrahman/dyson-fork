@@ -91,6 +91,7 @@ const DEFAULT_IMAGE_MODEL: &str = "google/gemini-3-pro-image-preview";
 const CHATGPT_SUBSCRIPTION_PROVIDER: &str = "chatgpt-subscription";
 const CLAUDE_SUBSCRIPTION_PROVIDER: &str = "claude-subscription";
 
+#[allow(clippy::cognitive_complexity)]
 pub async fn run() -> Result<()> {
     let bearer = std::env::var("SWARM_BEARER_TOKEN").unwrap_or_default();
     let bind = std::env::var("DYSON_BIND").unwrap_or_else(|_| DEFAULT_BIND.into());

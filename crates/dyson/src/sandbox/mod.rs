@@ -450,6 +450,7 @@ fn binary_on_path(name: &str) -> bool {
 ///
 /// The `Arc` wrapper enables subagents to share the parent's sandbox without
 /// cloning the entire sandbox tree.
+#[allow(clippy::cognitive_complexity)]
 pub fn create_sandbox(
     config: &crate::config::SandboxConfig,
     sandbox_bypass: Option<SandboxBypassGuard>,

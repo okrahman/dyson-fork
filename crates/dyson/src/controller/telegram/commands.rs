@@ -35,6 +35,7 @@ impl Drop for AgentGuard {
 
 /// Handle per-chat commands (/clear, /compact, /model) that need the agent lock.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::cognitive_complexity)]
 pub(super) async fn handle_per_chat_command(
     bot: &BotApi,
     text: &str,
@@ -133,6 +134,7 @@ pub(super) async fn handle_per_chat_command(
 ///
 /// Returns whether the command was handled.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::cognitive_complexity)]
 pub(super) async fn handle_instant_command(
     bot: &BotApi,
     text: &str,

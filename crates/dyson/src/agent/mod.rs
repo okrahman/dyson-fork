@@ -759,6 +759,7 @@ impl Agent {
     /// snapshot (`Arc<[Message]>`) is only materialised when at least one
     /// dream will activate.  This avoids cloning the entire conversation
     /// Vec on turns where no dream fires (e.g. turn 3 with EveryNTurns(5)).
+    #[allow(clippy::cognitive_complexity)]
     fn fire_dreams(&self, event: DreamEvent) {
         if self.conversation.messages.is_empty() {
             tracing::debug!(?event, "fire_dreams skipped: no messages");

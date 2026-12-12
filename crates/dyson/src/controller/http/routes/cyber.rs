@@ -298,6 +298,7 @@ fn only_fields(request: &Value, allowed: &[&str]) -> RouteResult<()> {
 
 /// Dispatch browser routes under `/api/cyber/*`. Caller must have already
 /// checked `state.cyber.is_some()` and `authorize_route`.
+#[allow(clippy::cognitive_complexity)]
 pub(super) async fn dispatch_api(
     req: Request<hyper::body::Incoming>,
     state: Arc<HttpState>,

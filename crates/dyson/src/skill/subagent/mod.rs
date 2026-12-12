@@ -565,6 +565,7 @@ impl SubagentSkill {
     /// behaviour); `Some(set)` means "only register tools whose name
     /// appears in `set`" — used by the SPA tool-picker to disable
     /// individual subagents without dropping the whole skill.
+    #[allow(clippy::cognitive_complexity)]
     pub fn new(
         configs: &[SubagentAgentConfig],
         settings: &crate::config::Settings,

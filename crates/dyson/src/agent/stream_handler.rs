@@ -83,6 +83,7 @@ pub use dyson_harness::ToolCall;
 /// tool call is available, this function returns that error so the agent can
 /// retry.  If at least one tool call is already complete, it returns those
 /// executable calls with `StopReason::ToolUse` instead of losing them.
+#[allow(clippy::cognitive_complexity)]
 pub async fn process_stream(
     stream: Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>,
     output: &mut dyn Output,

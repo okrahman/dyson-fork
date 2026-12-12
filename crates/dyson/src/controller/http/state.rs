@@ -398,6 +398,7 @@ impl ChatHandle {
     /// Snapshot the queue and write it to disk.  Deletes the file when
     /// the queue is empty so an empty queue + restart is observably
     /// the same as a fresh chat.
+    #[allow(clippy::cognitive_complexity)]
     async fn persist_queue(&self) {
         let Some(path) = &self.queue_path else { return };
         let snapshot: Vec<QueuedTurn> = {
@@ -1154,6 +1155,7 @@ impl HttpState {
     /// so tests can exercise the put-in-store side without touching the
     /// trait-object bus.  Returns the minted `(file_id, artefact_id)` on
     /// success, `None` when the file couldn't be read.
+    #[allow(clippy::cognitive_complexity)]
     pub(crate) fn publish_file_as_artefact_impl(
         &self,
         chat_id: &str,

@@ -738,6 +738,7 @@ impl StateSyncWorker {
         }
     }
 
+    #[allow(clippy::cognitive_complexity)]
     async fn sync_once(&mut self, config: &StateSyncConfig) -> FlushResult {
         let mut pushed = 0u64;
         let mut failed = 0u64;
@@ -906,6 +907,7 @@ impl StateSyncWorker {
         }
     }
 
+    #[allow(clippy::cognitive_complexity)]
     async fn sync_cyber_native_histories(
         &mut self,
         config: &StateSyncConfig,
@@ -1077,6 +1079,7 @@ struct StateFileUpload<'a> {
     body_b64: Option<String>,
 }
 
+#[allow(clippy::cognitive_complexity)]
 async fn post_state_file(
     config: &StateSyncConfig,
     file: &FileSnapshot,

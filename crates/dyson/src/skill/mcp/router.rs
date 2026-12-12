@@ -93,6 +93,7 @@ impl NotificationRouter {
     /// `tracing` at the mapped level.  The MCP `level` follows syslog
     /// severities; we collapse them onto tracing's five levels.  `logger`
     /// and `data` are spec-optional.
+    #[allow(clippy::cognitive_complexity)]
     fn route_log(&self, params: Option<Value>) {
         let params = params.unwrap_or(Value::Null);
         let level = params

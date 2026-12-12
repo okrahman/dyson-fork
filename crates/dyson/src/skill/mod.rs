@@ -207,6 +207,7 @@ fn sanitize_tool_name(raw: &str) -> String {
 /// Build skills and, when `settings.cyber.enabled` is true, enforce the cyber
 /// registration boundary and return the set of explicitly loaded remote HTTP
 /// MCP tool names for the dispatch-time allowlist.
+#[allow(clippy::cognitive_complexity)]
 pub async fn create_skills_with_cyber(
     settings: &crate::config::Settings,
     workspace: Option<&dyn crate::workspace::Workspace>,
