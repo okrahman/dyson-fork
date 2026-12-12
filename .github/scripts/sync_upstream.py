@@ -694,10 +694,15 @@ def collect_plan(git, origin, upstream, prs, check_driver):
 
 
 def verify_refs(git, origin, upstream, candidate):
-    if git.refs(origin) != (candidate.base, candidate.review or None):
+    expected = (candidate.base, candidate.review or None)
+    if git.refs(origin) != expected:
         raise SyncError("Fork or review branch moved while planning; rerun")
     if git.refs(upstream)[0] != candidate.source:
         raise SyncError("Upstream branch moved while planning; rerun")
+    # A maintainer may push during the upstream lookup. Finish on the fork
+    # because PR edits have no Git lease. The reads cannot be atomic.
+    if git.refs(origin) != expected:
+        raise SyncError("Fork or review branch moved during upstream check; rerun")
 
 
 def prepare(git, origin, upstream, prs, bundle, check_driver=None):

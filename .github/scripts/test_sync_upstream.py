@@ -357,6 +357,41 @@ class ForkSync(unittest.TestCase):
     def test_upstream_drift_holds_close_after_default_push(self):
         self.assert_upstream_drift_after_push("success", BASE)
 
+    def assert_concurrent_fork_edit_survives(self, result, other):
+        self.change(self.up, {"new": "first"})
+        self.run_sync("failure")
+        self.api.method.clear()
+        before = self.refs()
+        self.change(self.up, {"new": "second"})
+        cmd(self.work, "fetch", str(self.fork), f"refs/heads/{other}")
+        cmd(self.work, "switch", "-c", "maintainer", "FETCH_HEAD")
+        self.put("manual", "keep")
+        edited = self.commit("concurrent edit")
+        refs = self.git.refs
+
+        def during_read(remote):
+            if remote is self.upstream:
+                current = refs(self.origin)
+                if current != before and edited not in current:
+                    cmd(self.work, "push", str(self.fork), f"HEAD:refs/heads/{other}")
+            return refs(remote)
+
+        with (patch.object(self.git, "refs", side_effect=during_read),
+              patch.object(self.git, "push", wraps=self.git.push) as pushes,
+              self.assertRaisesRegex(SyncError, "Fork or review branch moved")):
+            self.run_sync(result)
+        pushes.assert_called_once()
+        pushed = pushes.call_args.args[2]
+        self.assertEqual(self.refs(), (edited, pushed) if other == BASE else (pushed, edited))
+        self.assertEqual(self.api.method, [])
+        self.assertIsNotNone(self.api.row)
+
+    def test_concurrent_base_edit_during_upstream_check_holds_report(self):
+        self.assert_concurrent_fork_edit_survives("failure", BASE)
+
+    def test_concurrent_review_edit_during_upstream_check_holds_close(self):
+        self.assert_concurrent_fork_edit_survives("success", REVIEW)
+
     def test_denied_reopen_preserves_old_tip_and_fresh_retry_pushes_once(self):
         self.change(self.up, {"new": "first"})
         self.run_sync("failure")
