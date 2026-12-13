@@ -1,0 +1,65 @@
+name: Advisory PR review
+
+on:
+  pull_request:
+    # Synchronize and converted_to_draft only cancel outdated reviews.
+    types: [opened, ready_for_review, synchronize, converted_to_draft, closed]
+
+permissions: {}
+concurrency:
+  group: advisory-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  preflight:
+    if: >-
+      github.repository == 'okrahman/dyson-fork' &&
+      (github.event.action == 'opened' || github.event.action == 'ready_for_review') &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.pull_request.user.login == 'okrahman' || github.event.pull_request.user.login == 'openbotgit[bot]') &&
+      (github.actor == 'okrahman' || github.actor == 'openbotgit[bot]') &&
+      (github.triggering_actor == 'okrahman' || github.triggering_actor == 'openbotgit[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      enabled: ${{ steps.keys.outputs.enabled }}
+      linear: ${{ steps.keys.outputs.linear }}
+    steps:
+      - id: keys
+        name: Check optional review configuration
+        env:
+          HAS_OPENAI: ${{ secrets.OPENAI_API_KEY != '' }}
+          HAS_LINEAR: ${{ secrets.LINEAR_API_KEY != '' }}
+        run: |
+          if [[ "$HAS_OPENAI" != true ]]; then
+            echo "::warning::OPENAI_API_KEY missing. Skipping review."
+            echo "Review skipped because OPENAI_API_KEY is missing." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ "$HAS_LINEAR" != true ]]; then
+            echo "::warning::LINEAR_API_KEY missing. Reviewing without Linear."
+            echo "Review running without Linear because LINEAR_API_KEY is missing." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "linear=$HAS_LINEAR" >> "$GITHUB_OUTPUT"
+
+  review:
+    needs: preflight
+    if: needs.preflight.outputs.enabled == 'true'
+    permissions:
+      contents: read
+      checks: read
+      issues: read
+      pull-requests: write
+    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@fc9aeca71ee7efb1d8feef21501eddad255bd29a
+    with:
+      api_base_url: https://api.openai.com/v1
+      model: gpt-6.2-sol
+      linear_enabled: ${{ needs.preflight.outputs.linear == 'true' }}
+      linear_team_keys: OMA
+      max_diff_chars: 100000
+      max_output_tokens: 4096
+    secrets:
+      REVIEW_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
