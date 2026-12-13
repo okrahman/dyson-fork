@@ -2,7 +2,7 @@ name: Advisory PR review
 
 on:
   pull_request:
-    # Synchronize and converted_to_draft only cancel outdated reviews.
+    # Synchronize, converted_to_draft and closed only cancel outdated reviews.
     types: [opened, ready_for_review, synchronize, converted_to_draft, closed]
 
 permissions: {}
@@ -46,7 +46,10 @@ jobs:
 
   review:
     needs: preflight
-    if: needs.preflight.outputs.enabled == 'true'
+    # Failed-job reruns may reuse a previous preflight result.
+    if: >-
+      needs.preflight.outputs.enabled == 'true' &&
+      (github.triggering_actor == 'okrahman' || github.triggering_actor == 'openbotgit[bot]')
     permissions:
       contents: read
       checks: read
