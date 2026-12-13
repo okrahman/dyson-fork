@@ -61,8 +61,11 @@ jobs:
       model: gpt-6.2-sol
       linear_enabled: ${{ needs.preflight.outputs.linear == 'true' }}
       linear_team_keys: OMA
-      max_diff_chars: 100000
-      max_output_tokens: 4096
+      expanded_context: true
+      adaptive_budgets: true
+      max_input_tokens: 80000
+      max_diff_chars: 150000
+      max_output_tokens: 0
     secrets:
       REVIEW_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
