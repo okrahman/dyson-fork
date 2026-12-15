@@ -25,6 +25,7 @@ jobs:
       source: ${{ steps.plan.outputs.source }}
       target: ${{ steps.plan.outputs.target }}
       review: ${{ steps.plan.outputs.review }}
+      lifecycle: ${{ steps.plan.outputs.lifecycle }}
       artifact_id: ${{ steps.bundle.outputs.artifact-id }}
     steps:
       - &load_driver
@@ -84,5 +85,6 @@ jobs:
           EXPECTED_SOURCE: ${{ needs.prepare.outputs.source }}
           EXPECTED_TARGET: ${{ needs.prepare.outputs.target }}
           EXPECTED_REVIEW: ${{ needs.prepare.outputs.review }}
+          EXPECTED_LIFECYCLE: ${{ needs.prepare.outputs.lifecycle }}
           CANDIDATE_CI_RESULT: ${{ needs.candidate_ci.result }}
         run: python3 -I "$RUNNER_TEMP/sync_upstream.py" apply

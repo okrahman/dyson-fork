@@ -1,6 +1,7 @@
 """Daily fork sync. Only Git objects enter the merge, never an upstream worktree."""
 import argparse
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -41,6 +42,30 @@ class SyncPlan(NamedTuple):
     source: str
     target: str
     review: str
+    lifecycle: str
+
+
+class ReviewState(NamedTuple):
+    active: dict | None
+    merged: dict | None
+    latest: dict | None
+
+    def pin(self) -> str:
+        # The open head is checked against the observed ref separately, including
+        # after our own push. Ignore GitHub's volatile test-merge SHA on open PRs.
+        if not any(self):
+            return "none"
+        evidence: list[list | None] = []
+        for field, row in self._asdict().items():
+            if row is None:
+                evidence.append(None)
+                continue
+            identity = [row["number"], row.get("title"), row["body"]]
+            if field != "active":
+                identity.extend([row["head"]["sha"], row["merged_at"], row.get("merge_commit_sha"),
+                                 row["head"]["repo"]["full_name"], row["base"]["repo"]["full_name"]])
+            evidence.append(identity)
+        return hashlib.sha256(json.dumps(evidence).encode()).hexdigest()
 
 
 class Remote:
@@ -239,11 +264,10 @@ def plan(git, base, source):
     return "review", merge_commit(git, tree, base, source), (unresolved, original)
 
 
-def check_review_tip(git, tip):
+def generated_tip(git, tip):
     # Keep a maintainer's manual commits, even when they were added to our branch.
     parents = git.sha("show", "-s", "--format=%P", tip).split()
-    if len(parents) != 2 or merge_commit(git, git.sha("rev-parse", tip + "^{tree}"), *parents) != tip:
-        raise SyncError("Review branch contains an unmanaged commit; inspect it before retrying")
+    return len(parents) == 2 and merge_commit(git, git.sha("rev-parse", tip + "^{tree}"), *parents) == tip
 
 
 # Report only evidence from pinned objects. Treat source text as literal Markdown code.
@@ -474,8 +498,8 @@ def ci_failure_report(git, candidate, github):
             f"sync parked it on `{REVIEW}` for review and left `{BASE}` untouched.\n\n"
             f"Fork `{base}` · upstream `{source}` · candidate `{target}`. "
             f"[Inspect all proposed fork changes]({compare}). {checks}"
-            "Fix the failing checks on this branch or upstream, then merge this pull request with a "
-            "merge commit to retain upstream ancestry.\n\n"
+            "Repair upstream or finish the repair on this PR with the managed marker intact. "
+            "Manual edits pause sync until merged. Use a merge commit to retain upstream ancestry.\n\n"
             f"What merging changes on the fork\n\n{report_patch(git, base, target, [])}")
     if len(body.encode()) > BODY_LIMIT:
         raise SyncError("The candidate report exceeds the GitHub PR body limit; manual review required")
@@ -509,35 +533,140 @@ class GitHub:
     def related_pulls(self, oid):
         return self.metadata("/commits/" + oid + "/pulls?per_page=100") or []
 
-    def find(self, state):
-        query = urlencode({"state": state, "base": BASE, "head": self.repo.split("/")[0] + ":" + REVIEW,
-                           "sort": "updated", "direction": "desc", "per_page": 2 if state == "open" else 1})
-        rows = self.api("?" + query)
-        if not rows:
-            return None
-        if len(rows) != 1:
-            raise SyncError("More than one review PR matches; inspect before retrying")
-        pr = rows[0]
-        if (pr["head"]["repo"]["full_name"] != self.repo or pr["head"]["ref"] != REVIEW
-                or pr["base"]["repo"]["full_name"] != self.repo or pr["base"]["ref"] != BASE
-                or not (pr["body"] or "").startswith(MARKER + "\n")):
+    def matching(self, state, **filters):
+        query = {"state": state, "sort": "updated", "direction": "desc", "per_page": 100, **filters}
+        rows = []
+        seen = set()
+        for page in range(1, 11):
+            if page > 1:
+                query["page"] = page
+            batch = self.api("?" + urlencode(query))
+            if not isinstance(batch, list) or len(batch) > query["per_page"]:
+                raise SyncError("Invalid pull request list; inspect before retrying")
+            for row in batch:
+                number = row.get("number") if isinstance(row, dict) else None
+                if type(number) is not int or number <= 0 or number in seen:
+                    raise SyncError("Invalid or repeated PR identity; rerun with stable history")
+                if row.get("state", state) != state or (state == "open" and row.get("merged_at") is not None):
+                    raise SyncError("PR state changed during lookup; rerun")
+                if state == "closed":
+                    try:
+                        valid = (row["head"]["ref"] == REVIEW and OID.fullmatch(row["head"]["sha"])
+                                 and row["head"]["repo"]["full_name"] == self.repo
+                                 and row["base"]["repo"]["full_name"] == self.repo
+                                 and isinstance(row["base"]["ref"], str)
+                                 and (row["body"] is None or isinstance(row["body"], str))
+                                 and (row["merged_at"] is None or
+                                      (isinstance(row["merged_at"], str) and row["merged_at"])))
+                    except (KeyError, TypeError):
+                        valid = False
+                    if not valid:
+                        raise SyncError("Invalid closed review PR evidence; inspect before retrying")
+                seen.add(number)
+            rows.extend(batch)
+            if len(batch) < 100 or state == "open":
+                return rows  # Multiple open results always refuse.
+        raise SyncError("Review PR history incomplete after ten pages; inspect before retrying")
+
+    def managed(self, pr, tip):
+        try:
+            valid = (pr["head"]["repo"]["full_name"] == self.repo
+                     and pr["head"]["ref"] == REVIEW and pr["head"]["sha"] == tip
+                     and pr["base"]["repo"]["full_name"] == self.repo
+                     and pr["base"]["ref"] == BASE
+                     and isinstance(pr["body"], str) and pr["body"].startswith(MARKER + "\n"))
+        except (KeyError, TypeError):
+            valid = False
+        if not valid:
             raise SyncError("Matching PR is unmanaged; inspect before retrying")
-        return pr
 
     def current(self):
-        return self.find("open")
+        rows = self.matching("open", base=BASE, head=self.repo.split("/")[0] + ":" + REVIEW, per_page=2)
+        if len(rows) > 1:
+            raise SyncError("Expected at most one open review PR; inspect before retrying")
+        return rows[0] if rows else None
 
-    def publish(self, old_pr, body, expected, title):
-        if old_pr is None:
-            closed = self.find("closed")
-            if closed and not closed["merged_at"]:
-                self.api(f"/{closed['number']}", {"state": "open", "title": title, "body": body}, "PATCH")
-            else:
-                self.api("", {"base": BASE, "head": REVIEW, "title": title, "body": body}, "POST")
+    def active_review(self, tip, observed):
+        owner = self.repo.split("/", 1)[0]
+        heads = self.matching("open", head=f"{owner}:{REVIEW}")
+        if self.matching("open", base=REVIEW):
+            raise SyncError("The review branch is the base of an active pull request; resolve it before retrying")
+        if len(heads) > 1:
+            raise SyncError("More than one active pull request uses the review branch; inspect before retrying")
+        current = heads[0] if heads else None
+        if current:
+            if not tip:
+                raise SyncError("The review branch is missing while its pull request is active; inspect before retrying")
+            self.managed(current, tip)
+        if observed is not None:
+            self.managed(observed, tip)
+        # A list response can lag a maintainer edit even at the same head SHA.
+        if ReviewState(observed, None, None).pin() != ReviewState(current, None, None).pin():
+            raise SyncError("Review pull request changed while planning; rerun")
+        return current
+
+    def review_state(self, git, base, tip, *, published_tip=None) -> ReviewState:
+        # After a review push the active head follows our new tip. The historical
+        # proof still belongs to the exact old tip that we displaced.
+        observed = self.current()
+        owner = self.repo.split("/", 1)[0]
+        closed = self.matching("closed", head=f"{owner}:{REVIEW}") if observed is None else []
+        current = self.active_review(published_tip or tip, observed)
+        if current:
+            if not generated_tip(git, published_tip or tip):
+                raise SyncError("The active review branch contains manual changes; finish review before retrying")
+            return ReviewState(current, None, None)
+
+        latest = next((pr for pr in closed if pr["base"]["ref"] == BASE), None)
+        if not tip or generated_tip(git, tip):
+            return ReviewState(None, None, latest)
+        if not git.ancestor(tip, base):
+            raise SyncError("The inactive review branch is neither a generated candidate nor merged into the pinned base")
+        merged = [pr for pr in closed if pr["head"]["sha"] == tip]
+        if len(merged) != 1:
+            raise SyncError("The inactive review branch is unmanaged or has ambiguous merge ownership; inspect before retrying")
+        pr = merged[0]
+        self.managed(pr, tip)
+        merge = pr.get("merge_commit_sha")
+        if not pr.get("merged_at") or not isinstance(merge, str) or not OID.fullmatch(merge):
+            raise SyncError("The inactive review pull request was not merged with its recorded tip; inspect before retrying")
+        if not git.ancestor(tip, merge) or not git.ancestor(merge, base):
+            raise SyncError("The pinned base does not retain the exact review tip through its merge; inspect before retrying")
+        return ReviewState(None, pr, latest)
+
+    def publication(self, state, review):
+        if state.active:
+            return "update", state.active["number"]
+        closed = state.latest
+        if closed:
+            self.managed(closed, closed["head"]["sha"])
+            if not closed["merged_at"]:
+                if closed["head"]["sha"] != review:
+                    raise SyncError("Closed review PR belongs to a different tip; verify the parked commit and "
+                                    "reconcile the PR manually without moving the branch")
+                return "reopen", closed["number"]
+        return "create", None
+
+    def reopen(self, git, base, tip, closed):
+        # Keep a denied reopen retryable at the exact closed head. Do not
+        # advertise the new candidate until its branch update has succeeded.
+        expected = ReviewState(closed, None, None).pin()
+        self.api(f"/{closed['number']}", {"state": "open"}, "PATCH")
+        if self.review_state(git, base, tip).pin() != expected:
+            raise SyncError("Review PR changed during reopen; inspect before retrying")
+        return expected
+
+    def publish(self, action, old_pr, body, expected, title):
+        operation, number = action
+        if operation == "create":
+            created = self.api("", {"base": BASE, "head": REVIEW, "title": title, "body": body}, "POST")
+            number = created["number"]
+        elif operation != "update":
+            raise SyncError("Expected an open review PR before publication")
         elif old_pr["body"] != body or old_pr["title"] != title:
-            self.api(f"/{old_pr['number']}", {"title": title, "body": body}, "PATCH")
-        current = self.current()
-        if not current or current["head"]["sha"] != expected or current["body"] != body:
+            self.api(f"/{number}", {"title": title, "body": body}, "PATCH")
+        current = self.active_review(expected, self.current())
+        if not current or current["number"] != number or current["body"] != body or current["title"] != title:
             raise SyncError("Review PR changed during publication; inspect and rerun")
         print(current["html_url"])
 
@@ -560,18 +689,20 @@ def collect_plan(git, origin, upstream, prs, check_driver):
     mode, target, paths = plan(git, base, source)
     if review:
         git.fetch(origin, REVIEW, review)
-        check_review_tip(git, review)
-    previous = prs.current()
-    if previous and previous["head"]["sha"] != review:
-        raise SyncError("Review PR head changed; rerun")
-    return SyncPlan(mode, base, source, target, review or ""), previous, paths
+    state = prs.review_state(git, base, review)
+    return SyncPlan(mode, base, source, target, review or "", state.pin()), state, paths
 
 
 def verify_refs(git, origin, upstream, candidate):
-    if git.refs(origin) != (candidate.base, candidate.review or None):
+    expected = (candidate.base, candidate.review or None)
+    if git.refs(origin) != expected:
         raise SyncError("Fork or review branch moved while planning; rerun")
     if git.refs(upstream)[0] != candidate.source:
         raise SyncError("Upstream branch moved while planning; rerun")
+    # A maintainer may push during the upstream lookup. Finish on the fork
+    # because PR edits have no Git lease. The reads cannot be atomic.
+    if git.refs(origin) != expected:
+        raise SyncError("Fork or review branch moved during upstream check; rerun")
 
 
 def prepare(git, origin, upstream, prs, bundle, check_driver=None):
@@ -586,11 +717,11 @@ def prepare(git, origin, upstream, prs, bundle, check_driver=None):
 
 
 def apply(git, origin, upstream, prs, expected, check_driver=None, ci_result=None):
-    candidate, previous, records = collect_plan(git, origin, upstream, prs, check_driver)
+    candidate, state, records = collect_plan(git, origin, upstream, prs, check_driver)
     if candidate != expected:
         changed = [field for field in candidate._fields if getattr(candidate, field) != getattr(expected, field)]
         raise SyncError("Sync plan changed since prepare (" + ", ".join(changed) + "); rerun")
-    mode, base, source, target, review = candidate
+    mode, base, source, target, review, lifecycle = candidate
     review = review or None
     verify_refs(git, origin, upstream, candidate)
     ci = ci_result if ci_result is not None else os.environ.get("CANDIDATE_CI_RESULT", "skipped")
@@ -604,29 +735,45 @@ def apply(git, origin, upstream, prs, expected, check_driver=None, ci_result=Non
     if parked or mode == "review":
         # A fast-forward candidate is not a merge commit, so park a deterministic
         # two-parent merge of the fork base and upstream whose tree matches upstream.
-        # Reruns recompute the same tip and check_review_tip keeps validating it.
+        # Reruns recompute the same tip and generated_tip keeps validating it.
         tip = merge_commit(git, git.sha("rev-parse", source + "^{tree}"), base, source) \
             if parked and mode == "fast-forward" else target
         title = FAILURE_TITLE if parked else REVIEW_TITLE
         body = ci_failure_report(git, candidate, prs) if parked else conflict_report(git, candidate, records, prs)
+        action = prs.publication(state, review)
+        # Git leases cannot cover PR metadata. Recheck after the potentially
+        # slow report and again across the Git/API boundary before any PR edit.
+        refreshed = prs.review_state(git, base, review)
+        if refreshed.pin() != lifecycle or prs.publication(refreshed, review) != action:
+            raise SyncError("Review PR changed during reporting; rerun")
         verify_refs(git, origin, upstream, candidate)
+        if action[0] == "reopen":
+            lifecycle = prs.reopen(git, base, review, refreshed.latest)
+            action = "update", action[1]
+            verify_refs(git, origin, upstream, candidate)
         if tip != review:
             git.push(origin, REVIEW, tip, review)
-        if git.refs(origin) != (base, tip):
-            raise SyncError("Fork or review branch moved before PR publication; rerun")
-        prs.publish(previous, body, tip, title)
+        live = prs.review_state(git, base, review, published_tip=tip)
+        if live.pin() != lifecycle or prs.publication(live, review) != action:
+            raise SyncError("Review PR changed before publication; inspect and rerun")
+        verify_refs(git, origin, upstream, candidate._replace(review=tip))
+        prs.publish(action, live.active, body, tip, title)
         if git.refs(origin) != (base, tip):
             raise SyncError("Fork or review branch moved during PR publication; rerun")
     else:
+        if prs.review_state(git, base, review).pin() != lifecycle:
+            raise SyncError("Review PR changed before completion; rerun")
+        verify_refs(git, origin, upstream, candidate)
         if target != base:
             git.push(origin, BASE, target, base)
         if git.refs(origin) != (target, review):
             raise SyncError("Fork or review branch moved before completion; rerun")
-        if previous:
-            current = prs.current()
+        if state.active:
+            current = prs.active_review(review, prs.current())
             if current:
-                if (current["number"], current["head"]["sha"]) != (previous["number"], review):
+                if ReviewState(current, None, None).pin() != lifecycle:
                     raise SyncError("Review PR changed; inspect before closing")
+                verify_refs(git, origin, upstream, candidate._replace(base=target))
                 prs.close(current)
     return mode
 
@@ -651,7 +798,8 @@ def expected_plan():
         raise SyncError(f"Missing prepared plan field: {exc.args[0]}") from exc
     if (expected.mode not in MODES or any(not OID.fullmatch(oid)
                                         for oid in (expected.base, expected.source, expected.target))
-            or (expected.review and not OID.fullmatch(expected.review))):
+            or (expected.review and not OID.fullmatch(expected.review))
+            or not re.fullmatch(r"none|[0-9a-f]{64}", expected.lifecycle)):
         raise SyncError("Invalid prepared sync plan")
     return expected
 
