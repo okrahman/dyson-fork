@@ -2,8 +2,8 @@ name: Advisory PR review
 
 on:
   pull_request:
-    # Synchronize, converted_to_draft and closed only cancel outdated reviews.
-    types: [opened, ready_for_review, synchronize, converted_to_draft, closed]
+    # Ready and closed events only cancel superseded draft reviews.
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, closed]
 
 permissions: {}
 concurrency:
@@ -14,24 +14,42 @@ jobs:
   preflight:
     if: >-
       github.repository == 'okrahman/dyson-fork' &&
-      (github.event.action == 'opened' || github.event.action == 'ready_for_review') &&
-      !github.event.pull_request.draft &&
+      (github.event.action == 'opened' || github.event.action == 'synchronize' ||
+       github.event.action == 'reopened' || github.event.action == 'converted_to_draft') &&
+      github.event.pull_request.state == 'open' && github.event.pull_request.draft &&
+      github.event.pull_request.base.ref == 'master' &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       (github.event.pull_request.user.login == 'okrahman' || github.event.pull_request.user.login == 'openbotgit[bot]') &&
       (github.actor == 'okrahman' || github.actor == 'openbotgit[bot]') &&
       (github.triggering_actor == 'okrahman' || github.triggering_actor == 'openbotgit[bot]')
     runs-on: ubuntu-latest
     timeout-minutes: 2
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
+      attempt: ${{ github.run_attempt }}
       enabled: ${{ steps.keys.outputs.enabled }}
       linear: ${{ steps.keys.outputs.linear }}
     steps:
       - id: keys
         name: Check optional review configuration
         env:
+          GH_TOKEN: ${{ github.token }}
           HAS_OPENAI: ${{ secrets.OPENAI_API_KEY != '' }}
           HAS_LINEAR: ${{ secrets.LINEAR_API_KEY != '' }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          set -euo pipefail
+          [[ $PR_NUMBER =~ ^[1-9][0-9]*$ && $HEAD_SHA =~ ^[a-f0-9]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" | jq -e \
+            --argjson number "$PR_NUMBER" --arg repo "$GITHUB_REPOSITORY" --arg head "$HEAD_SHA" '
+              .number == $number and .state == "open" and .draft == true
+              and .base.ref == "master" and .base.repo.full_name == $repo
+              and .head.repo.full_name == $repo and .head.sha == $head
+            ' > /dev/null
           if [[ "$HAS_OPENAI" != true ]]; then
             echo "::warning::OPENAI_API_KEY missing. Skipping review."
             echo "Review skipped because OPENAI_API_KEY is missing." >> "$GITHUB_STEP_SUMMARY"
@@ -46,21 +64,33 @@ jobs:
 
   review:
     needs: preflight
-    # Failed-job reruns may reuse a previous preflight result.
+    # A failed-job rerun can retain a stale preflight. Require a fresh live check.
     if: >-
       needs.preflight.outputs.enabled == 'true' &&
+      needs.preflight.outputs.attempt == github.run_attempt &&
+      github.repository == 'okrahman/dyson-fork' &&
+      (github.event.action == 'opened' || github.event.action == 'synchronize' ||
+       github.event.action == 'reopened' || github.event.action == 'converted_to_draft') &&
+      github.event.pull_request.state == 'open' && github.event.pull_request.draft &&
+      github.event.pull_request.base.ref == 'master' &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.pull_request.user.login == 'okrahman' || github.event.pull_request.user.login == 'openbotgit[bot]') &&
+      (github.actor == 'okrahman' || github.actor == 'openbotgit[bot]') &&
       (github.triggering_actor == 'okrahman' || github.triggering_actor == 'openbotgit[bot]')
     permissions:
       contents: read
       checks: read
       issues: read
       pull-requests: write
-    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@advisory-stable
+    uses: okrahman/hobby-developer-review-skill/.github/workflows/review.yml@3d36dc39c96ff33888f19b16b37168a5c5f42076
     with:
       api_base_url: https://api.openai.com/v1
       model: gpt-6.2-sol
       linear_enabled: ${{ needs.preflight.outputs.linear == 'true' }}
       linear_team_keys: OMA
+      draft_advisory_enabled: true
+      draft_advisory_base_ref: master
     secrets:
       REVIEW_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
